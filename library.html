@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>보관함 · NAI 자동저장</title>
+  <link rel="icon" href="icons/icon32.png">
+  <link rel="stylesheet" href="library.css">
+</head>
+<body data-theme="dark">
+  <div class="app">
+    <aside class="side">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><span data-icon="sparkle" data-size="15"></span></span>
+        <span class="brand-name">보관함</span>
+      </div>
+      <nav class="nav" aria-label="모아 보기"></nav>
+      <div class="side-label">셀렉</div>
+      <nav class="nav nav-cull" aria-label="셀렉"></nav>
+      <div class="side-label">캐릭터</div>
+      <nav class="nav nav-chars" aria-label="캐릭터"></nav>
+      <div class="grow"></div>
+      <div class="side-label">연결</div>
+      <div class="folder-box" data-state="none"></div>
+      <div class="folder-box notion-box" data-state="none"></div>
+      <div class="folder-box aes-box" data-state="none"></div>
+      <div class="side-foot">
+        <button class="nav-item help-open" type="button" aria-expanded="false" title="보관함에서 할 수 있는 것과 하는 방법"><span data-icon="help" data-size="16"></span><span class="label">안내</span></button>
+        <button class="nav-item settings-open" type="button" title="모양 · 보관함 · AI 점수 · 태그 뜻 · 데이터"><span data-icon="settings" data-size="16"></span><span class="label">설정</span></button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="toolbar">
+        <div class="tb-left"><h1 class="title">전체</h1><span class="count"></span></div>
+        <div class="search-wrap">
+          <label class="search">
+            <span data-icon="search" data-size="17"></span>
+            <span class="sr">프롬프트로 찾기</span>
+            <input class="search-input" type="search" placeholder="프롬프트로 찾기 · 예: 교실 웃음 (빼려면 -hat)" autocomplete="off">
+          </label>
+        </div>
+        <div class="tb-right">
+        <div class="set-seg view-seg" role="radiogroup" aria-label="보기">
+          <button type="button" role="radio" data-view="grid" aria-checked="true" title="그림을 한 장씩 봐요">그림</button>
+          <button type="button" role="radio" data-view="board" aria-checked="false" title="캐릭터마다 배경 × 표정 칸으로 모아서, 어느 칸을 셀렉했는지 보여 줘요">셀렉 현황</button>
+        </div>
+        <div class="menu-wrap sort-wrap"><button class="btn plain sort-btn" type="button" aria-haspopup="menu" title="정렬 순서 · ←/→와 셀렉도 이 순서를 따라가요"></button></div>
+        <span class="tb-sep" aria-hidden="true"></span>
+        <button class="btn plain open-files" type="button" title="다른 폴더에 있는 그림도 열어서 프롬프트를 보거나 사본을 만들어요. 보관함에는 넣지 않아요. 창에 끌어다 놓아도 돼요.">
+          <span data-icon="file" data-size="16"></span>
+          파일 열기…
+        </button>
+        </div>
+        <input class="file-input" type="file" accept="image/png,image/webp,.png,.webp" multiple hidden>
+      </header>
+
+      <section class="settings-pane" hidden aria-label="설정">
+        <div class="set-scroll"></div>
+      </section>
+      <div class="body">
+        <section class="gallery" aria-label="그림">
+          <div class="banner" hidden></div>
+          <div class="board" hidden></div>
+          <div class="grid" role="listbox" aria-multiselectable="true" aria-label="그림 목록"></div>
+          <div class="sentinel" aria-hidden="true"></div>
+          <div class="empty" hidden></div>
+        </section>
+        <aside class="inspector" aria-label="자세히"></aside>
+        <div class="sel-bar" hidden role="toolbar" aria-label="고른 그림">
+          <div class="sel-pill">
+            <span class="sel-count"></span>
+            <button class="sel-btn pick-all" type="button" title="지금 보이는 그림을 모두 골라요 (⌘/Ctrl+A)">모두 선택</button>
+            <button class="sel-btn clear-sel" type="button" title="선택 해제 (Esc)">선택 해제</button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div class="lightbox" hidden role="dialog" aria-modal="true" aria-label="크게 보기">
+    <div class="lb-top"><span class="lb-name"></span><span class="lb-cull"></span><span class="lb-count"></span><button class="lb-close" type="button" aria-label="닫기" title="닫기 (Esc)">×</button></div>
+    <div class="lb-stage"><img class="lb-img" alt=""></div>
+    <button class="lb-nav lb-prev" type="button" aria-label="이전 그림">‹</button>
+    <button class="lb-nav lb-next" type="button" aria-label="다음 그림">›</button>
+    <div class="lb-note" hidden>작은 미리보기라 흐릿해요. 왼쪽 아래에서 NovelAI 폴더를 연결하면 원본 화질로 보여요.</div>
+    <div class="lb-actions" role="group" aria-label="셀렉">
+      <button type="button" data-lb-label="pick" title="채택 (Q)">채택 <kbd>Q</kbd></button>
+      <button type="button" data-lb-label="hold" title="B컷 (W)">B컷 <kbd>W</kbd></button>
+      <button type="button" data-lb-label="reject" title="탈락 (E)">탈락 <kbd>E</kbd></button>
+      <button type="button" data-lb-label="none" title="미분류 (R)">미분류 <kbd>R</kbd></button>
+    </div>
+    <div class="lb-hint">←/→ 넘기기 · 채택·B컷·탈락을 고르면 다음 장으로 · 그림 누르면 실제 크기 · Esc 닫기</div>
+  </div>
+
+  <div class="compare" hidden role="dialog" aria-modal="true" aria-label="비교">
+    <div class="cmp-top">
+      <button class="cmp-nav cmp-prev-group" type="button" aria-label="이전 이름" title="같은 이름 묶음: 이전 ([)">‹</button>
+      <div class="cmp-titles"><span class="cmp-title"></span><span class="cmp-sub"></span></div>
+      <button class="cmp-nav cmp-next-group" type="button" aria-label="다음 이름" title="같은 이름 묶음: 다음 (])">›</button>
+      <div class="cmp-aes" hidden></div>
+      <span class="grow"></span>
+      <div class="cmp-seg" role="radiogroup" aria-label="보는 방법">
+        <button type="button" role="radio" data-cmp-mode="pair" title="왼쪽 미분류 · 오른쪽 채택을 나란히 (M)">나란히</button>
+        <button type="button" role="radio" data-cmp-mode="grid" title="모두 한 화면에 (M)">한눈에</button>
+      </div>
+      <div class="cmp-seg cmp-filter" role="radiogroup" aria-label="보이는 그림">
+        <button type="button" role="radio" data-cmp-filter="all">전체</button>
+        <button type="button" role="radio" data-cmp-filter="keep" title="탈락은 빼고 봐요">탈락 빼기</button>
+        <button type="button" role="radio" data-cmp-filter="pick">채택만</button>
+      </div>
+      <button class="lb-close cmp-close" type="button" aria-label="닫기" title="닫기 (Esc)">×</button>
+    </div>
+    <div class="cmp-grid"></div>
+    <div class="cmp-hint"></div>
+  </div>
+
+  <div class="drop-overlay" hidden>
+    <div class="drop-card">
+      <span data-icon="download_circle" data-size="40"></span>
+      <strong>여기에 놓으면 그림 정보를 읽어요</strong>
+      <span>읽은 뒤 메타데이터 지운 사본도 만들 수 있어요</span>
+    </div>
+  </div>
+  <div class="toast" role="status" aria-live="polite" hidden></div>
+  <dialog class="dialog"></dialog>
+  <dialog class="censor-dialog" aria-label="검열 사본 만들기"></dialog>
+
+  <script src="nai-meta.js"></script>
+  <script src="lib-db.js"></script>
+  <script src="tag-ko.js"></script>
+  <script src="vendor/ort/ort.wasm.min.js"></script>
+  <script src="censor.js"></script>
+  <script src="notion.js"></script>
+  <script src="icons.js"></script>
+  <script src="taste.js"></script>
+  <script src="aesthetic.js"></script>
+  <script src="library.js"></script>
+  <script src="library-tour.js"></script>
+</body>
+</html>
