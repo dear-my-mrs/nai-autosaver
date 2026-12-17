@@ -633,9 +633,54 @@
     return ok;
   }
 
-  // 대기열 항목의 스텝 · 가이던스 · Effort. Effort, steps and guidance are set
-  // on the screen; steps / guidance / size also ride on the request
-  // (i2i-hook.js "settings" mode) so they hold even if the screen didn't take.
+  // NovelAI's Resolution preset picker (react-select combobox) and Width/Height fallback.
+  function findResolutionPicker() {
+    const modelInput = findModelPicker();
+    const resRe = /\b\d{3,4}\s*[x×]\s*\d{3,4}\b|portrait|landscape|square|wallpaper/i;
+    return Array.from(document.querySelectorAll("input[role=combobox]")).find((el) => {
+      if (el === modelInput || el.closest(`#${HOST_ID}`) || !el.offsetParent) return false;
+      const aria = el.getAttribute("aria-label") || "";
+      if (/resolution|size/i.test(aria)) return true;
+      return resRe.test(shownModelName(el));
+    }) || null;
+  }
+
+  async function setScreenResolution(size) {
+    if (!size || !size.width || !size.height) return false;
+    const dimRe = new RegExp(`\\b${size.width}\\s*[x×]\\s*${size.height}\\b`, "i");
+    const picker = findResolutionPicker();
+    if (picker) {
+      if (dimRe.test(shownModelName(picker))) return true;
+      picker.focus();
+      pressKey(picker, "ArrowDown", 40);
+      const option = await waitFor(() => Array.from(document.querySelectorAll('[role=option], [id*="-option-"]'))
+        .find((el) => !el.closest(`#${HOST_ID}`) && dimRe.test(String(el.textContent || ""))));
+      if (option) {
+        for (const type of ["mousedown", "mouseup"]) option.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0 }));
+        option.click();
+        const switched = await waitFor(() => dimRe.test(shownModelName(picker)), 2000);
+        picker.blur();
+        if (switched) {
+          logEvent("info", `NovelAI 화면 해상도를 ${size.label} (${size.width}×${size.height})로 바꿈`);
+          await delay(200);
+          return true;
+        }
+      } else {
+        pressKey(picker, "Escape", 27);
+        picker.blur();
+      }
+    }
+    const wOk = await setScreenNumber("Width", size.width);
+    const hOk = await setScreenNumber("Height", size.height);
+    if (wOk && hOk) {
+      logEvent("info", `NovelAI 화면 해상도를 ${size.label} (${size.width}×${size.height})로 바꿈`);
+      return true;
+    }
+    return false;
+  }
+
+  // 대기열 항목의 스텝 · 가이던스 · Effort · 해상도. 모두 화면 칸도 맞추고
+  // 요청에도 같이 넣어요 (i2i-hook.js "settings" mode).
   let queueSettingsArmed = false;
   let queueSettingsConfirmed = false;
   async function applyQueueItemSettings(item) {
@@ -653,6 +698,7 @@
     if (settings.guidance != null) await setScreenNumber("Guidance", settings.guidance);
     // 해상도를 비워 두면 Normal 가로(1216×832). 화면 값은 따라가지 않아요.
     const size = Store.RESOLUTIONS[settings.resolution || "landscape"];
+    if (size) await setScreenResolution(size);
     if (settings.steps != null || settings.guidance != null || size) {
       const armed = await i2iHookCall("arm", { spec: { mode: "settings", settings: { steps: settings.steps, scale: settings.guidance, width: size?.width, height: size?.height, seed: settings.seed } } }, 3000);
       if (!armed) return { ok: false, error: "NovelAI 페이지를 한 번 새로고침해 주세요. (스텝·가이던스를 넣을 준비가 안 됐어요)" };
