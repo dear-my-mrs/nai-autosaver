@@ -244,7 +244,7 @@
   let i2iSettings = { ...I2I_DEFAULTS };
   const i2iState = { label: "", entries: [], reading: false, readDone: 0, done: new Set(), costConfirmAt: 0 };
   // 프롬프트 대기열: 그림 파일 이름(= 대기열 항목 제목)으로 항목을 찾아 그 항목의 프롬프트로 i2i
-  const i2iPromptQueue = { label: "", map: new Map(), count: 0 };
+  const i2iPromptQueue = { label: "", labels: [], map: new Map(), count: 0 };
 
   function i2iQueueKey(name) {
     return normalizeScanKey(i2iStem(name));
@@ -255,48 +255,77 @@
     return i2iPromptQueue.map.get(i2iQueueKey(entry.name)) || null;
   }
 
-  async function loadI2IPromptQueue(file) {
-    if (!file) return;
-    let text = "";
-    try {
-      text = await file.text();
-    } catch (error) {
-      setStatus(`대기열 파일을 읽지 못했어요: ${error?.message || error}`, "error");
+  async function loadI2IPromptQueue(fileOrList, { append = false } = {}) {
+    const files = (fileOrList && typeof fileOrList.length === "number" ? Array.from(fileOrList) : [fileOrList]).filter(Boolean);
+    if (!files.length) return;
+    const valid = [];
+    const failed = [];
+    for (const file of files) {
+      let text = "";
+      try {
+        text = await file.text();
+      } catch (error) {
+        failed.push({ name: file.name || "파일", error: error?.message || String(error) });
+        continue;
+      }
+      const parsed = Store.parseExportEnvelope(text);
+      if (!parsed.ok) {
+        failed.push({ name: file.name || "파일", error: parsed.error });
+        continue;
+      }
+      valid.push({ name: String(file.name || "대기열").replace(/\.json$/i, ""), queue: parsed.queue });
+    }
+    if (!valid.length) {
+      setStatus(failed.length === 1 ? `대기열 파일을 읽지 못했어요: ${failed[0].error}` : `대기열 파일을 읽지 못했어요. (${failed.length}개 파일 실패)`, "error");
       return;
     }
-    const parsed = Store.parseExportEnvelope(text);
-    if (!parsed.ok) {
-      setStatus(parsed.error, "error");
-      return;
+    const useAppend = Boolean(append && i2iPromptQueue.map.size);
+    const map = useAppend ? new Map(i2iPromptQueue.map) : new Map();
+    const labels = useAppend ? [...(i2iPromptQueue.labels || [])] : [];
+    let addedItems = 0;
+    for (const entry of valid) {
+      labels.push(entry.name);
+      const { items, options } = entry.queue;
+      addedItems += items.length;
+      const seenInFile = new Set();
+      for (const item of items) {
+        const key = normalizeScanKey(Store.sanitizeFileName(item.title, "")) || normalizeScanKey(Store.normalizeTitle(item.title, ""));
+        if (!key || seenInFile.has(key)) continue;
+        seenInFile.add(key);
+        const prompts = splitCharacterBlocks(item.characterPrompt);
+        const negatives = splitCharacterBlocks(item.negativePrompt);
+        const characters = prompts.map((prompt, i) => ({ prompt, negative: negatives[i] || "" })).filter((c) => c.prompt || c.negative);
+        const record = {
+          title: item.title,
+          base: Store.effectiveBase(item, options).trim(),
+          negative: Store.effectiveBaseNegative(item, options).trim(),
+          characters,
+        };
+        map.set(key, record);
+        const raw = normalizeScanKey(Store.normalizeTitle(item.title, ""));
+        if (raw && !seenInFile.has(raw)) {
+          seenInFile.add(raw);
+          map.set(raw, record);
+        }
+      }
     }
-    const { items, options } = parsed.queue;
-    const map = new Map();
-    for (const item of items) {
-      const key = normalizeScanKey(Store.sanitizeFileName(item.title, "")) || normalizeScanKey(Store.normalizeTitle(item.title, ""));
-      if (!key || map.has(key)) continue;
-      const prompts = splitCharacterBlocks(item.characterPrompt);
-      const negatives = splitCharacterBlocks(item.negativePrompt);
-      const characters = prompts.map((prompt, i) => ({ prompt, negative: negatives[i] || "" })).filter((c) => c.prompt || c.negative);
-      map.set(key, {
-        title: item.title,
-        base: Store.effectiveBase(item, options).trim(),
-        negative: Store.effectiveBaseNegative(item, options).trim(),
-        characters,
-      });
-      const raw = normalizeScanKey(Store.normalizeTitle(item.title, ""));
-      if (raw && !map.has(raw)) map.set(raw, map.get(key));
-    }
-    i2iPromptQueue.label = file.name.replace(/\.json$/i, "");
+    const uniqueLabels = [...new Set(labels)];
+    i2iPromptQueue.labels = labels;
+    i2iPromptQueue.label = uniqueLabels.length <= 1 ? (uniqueLabels[0] || "") : `${uniqueLabels[0]} 외 ${uniqueLabels.length - 1}개`;
     i2iPromptQueue.map = map;
-    i2iPromptQueue.count = items.length;
+    i2iPromptQueue.count = (useAppend ? i2iPromptQueue.count : 0) + addedItems;
     renderI2IQueueNote();
     renderI2IList();
     const matched = i2iState.entries.filter((e) => i2iQueueMatch(e)).length;
-    setStatus(`프롬프트 대기열 「${i2iPromptQueue.label}」 ${items.length}개 항목을 읽었어요.${i2iState.entries.length ? ` 고른 그림 ${i2iState.entries.length}장 중 ${matched}장이 맞아요.` : ""}`, "ok");
+    const fileLabel = valid.length === 1 ? `「${valid[0].name}」` : `${valid.length}개 파일`;
+    const verb = useAppend ? `추가했어요 (전체 ${i2iPromptQueue.count}개 항목)` : "읽었어요";
+    const failNote = failed.length ? ` · 읽지 못한 파일 ${failed.length}개(${failed.map((f) => f.name).join(", ")})` : "";
+    setStatus(`프롬프트 대기열 ${fileLabel} ${addedItems}개 항목을 ${verb}.${i2iState.entries.length ? ` 고른 그림 ${i2iState.entries.length}장 중 ${matched}장이 맞아요.` : ""}${failNote}`, failed.length ? "warn" : "ok");
   }
 
   function clearI2IPromptQueue() {
     i2iPromptQueue.label = "";
+    i2iPromptQueue.labels = [];
     i2iPromptQueue.map = new Map();
     i2iPromptQueue.count = 0;
     renderI2IQueueNote();
@@ -313,6 +342,7 @@
       }
     }
     if (ui.i2iQueueClear) ui.i2iQueueClear.hidden = !i2iPromptQueue.map.size;
+    if (ui.i2iQueueAppend) ui.i2iQueueAppend.hidden = !i2iPromptQueue.map.size;
   }
 
   function normalizeI2ISettings(stored) {
@@ -1140,18 +1170,52 @@
         ui.i2iFile.value = "";
       });
     });
-    panelShadow.querySelector(".ias-i2i-queue-pick")?.addEventListener("click", () => {
+    let i2iQueueAppendMode = false;
+    const openI2IQueuePicker = (appendMode) => {
       if (i2iRun.active) {
         setStatus("i2i 하는 동안에는 대기열을 바꿀 수 없어요.", "warn");
         return;
       }
+      i2iQueueAppendMode = Boolean(appendMode);
       ui.i2iQueueFile?.click();
-    });
+    };
+    ui.i2iQueuePick?.addEventListener("click", () => openI2IQueuePicker(false));
+    ui.i2iQueueAppend?.addEventListener("click", () => openI2IQueuePicker(true));
     ui.i2iQueueFile?.addEventListener("change", () => {
-      void loadI2IPromptQueue(ui.i2iQueueFile.files?.[0]).finally(() => {
-        ui.i2iQueueFile.value = "";
-      });
+      const files = Array.from(ui.i2iQueueFile.files || []);
+      const append = i2iQueueAppendMode;
+      i2iQueueAppendMode = false;
+      ui.i2iQueueFile.value = "";
+      void loadI2IPromptQueue(files, { append });
     });
+    if (ui.i2iQueueGroup) {
+      ui.i2iQueueGroup.addEventListener("dragover", (event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = i2iRun.active ? "none" : "copy";
+        if (!i2iRun.active) ui.i2iQueueGroup.dataset.filedrop = "true";
+      });
+      ui.i2iQueueGroup.addEventListener("dragleave", (event) => {
+        if (!ui.i2iQueueGroup.contains(event.relatedTarget)) delete ui.i2iQueueGroup.dataset.filedrop;
+      });
+      ui.i2iQueueGroup.addEventListener("drop", (event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        delete ui.i2iQueueGroup.dataset.filedrop;
+        if (i2iRun.active) {
+          setStatus("i2i 하는 동안에는 대기열을 바꿀 수 없어요.", "warn");
+          return;
+        }
+        const files = Array.from(event.dataTransfer?.files || []).filter((f) => /\.json$/i.test(f.name) || f.type === "application/json");
+        if (!files.length) {
+          setStatus("대기열 JSON(.json) 파일을 끌어다 놓아 주세요.", "warn");
+          return;
+        }
+        void loadI2IPromptQueue(files, { append: true });
+      });
+    }
     ui.i2iQueueClear?.addEventListener("click", () => {
       if (!i2iRun.active) clearI2IPromptQueue();
     });
@@ -1903,6 +1967,9 @@
     swapButtonIcon(ui.i2iRunButton, mine ? "stop" : "play_arrow");
     ui.i2iRunButton.disabled = !mine && (i2iRun.active || autoRun.active || queueRun.active || !i2iState.entries.length || i2iState.reading);
     for (const button of panelShadow?.querySelectorAll(".ias-i2i-pick") || []) button.disabled = i2iRun.active;
+    if (ui.i2iQueuePick) ui.i2iQueuePick.disabled = i2iRun.active;
+    if (ui.i2iQueueAppend) ui.i2iQueueAppend.disabled = i2iRun.active;
+    if (ui.i2iQueueClear) ui.i2iQueueClear.disabled = i2iRun.active;
     renderRegenControls();
   }
 
@@ -6359,22 +6426,80 @@
     setStatus("대기열 JSON을 내보냈어요.", "ok");
   }
 
-  async function importQueueFromFile(file) {
-    if (!file) {
+  let queueImportMode = "ask";
+
+  async function importQueuesFromFiles(fileList, { mode = "ask" } = {}) {
+    const files = (fileList && typeof fileList.length === "number" ? Array.from(fileList) : [fileList]).filter(Boolean);
+    if (!files.length) {
       return;
     }
-    try {
-      const parsed = Store.parseExportEnvelope(await file.text());
-      if (!parsed.ok) {
-        setStatus(parsed.error, "warn");
+    if (queueRun.active) {
+      setStatus("대기열이 돌아가는 중이에요. 멈춘 뒤 넣어 주세요.", "warn");
+      return;
+    }
+    await loadQueueState();
+    const valid = [];
+    const failed = [];
+    for (const file of files) {
+      try {
+        const parsed = Store.parseExportEnvelope(await file.text());
+        if (parsed.ok) {
+          valid.push({ name: String(file.name || "대기열").replace(/\.json$/i, ""), queue: parsed.queue });
+        } else {
+          failed.push({ name: file.name || "파일", error: parsed.error });
+        }
+      } catch (error) {
+        failed.push({ name: file.name || "파일", error: "JSON 파일을 읽지 못했습니다." });
+      }
+    }
+    if (!valid.length) {
+      setStatus(failed.length === 1 ? failed[0].error : `대기열 JSON을 가져오지 못했어요. (${failed.length}개 파일 실패)`, "warn");
+      return;
+    }
+
+    const incomingCount = valid.reduce((sum, entry) => sum + entry.queue.items.length, 0);
+    let resolvedMode = mode === "append" || mode === "replace" ? mode : "replace";
+    if (mode === "ask" && queueState.items.length > 0) {
+      const fileLabel = valid.length === 1 ? `「${valid[0].name}」(${incomingCount}개 항목)` : `${valid.length}개 파일(${incomingCount}개 항목)`;
+      const choice = await iosAlert({
+        title: `대기열에 이미 ${queueState.items.length}개 항목이 있어요`,
+        message: `${fileLabel}을 지금 대기열 뒤에 이어서 추가할까요, 아니면 새로 바꿀까요?`,
+        buttons: [
+          { label: "뒤에 추가", value: "append", primary: true },
+          { label: "새로 바꾸기", value: "replace" },
+          { label: "취소", value: "cancel", cancel: true },
+        ],
+      });
+      if (choice !== "append" && choice !== "replace") {
         return;
       }
-      queueState = parsed.queue;
-      await persistQueueState();
-      setStatus(`대기열을 가져왔어요. (${queueState.items.length}개)`, "ok");
-    } catch (error) {
-      setStatus("대기열 JSON을 가져오지 못했어요.", "warn");
+      resolvedMode = choice;
     }
+    if (queueRun.active) {
+      setStatus("대기열이 돌아가는 중이에요. 멈춘 뒤 넣어 주세요.", "warn");
+      return;
+    }
+
+    const hadItemsBefore = queueState.items.length > 0;
+    const merged = Store.mergeQueues(queueState, valid.map((entry) => entry.queue), { mode: resolvedMode });
+    queueState = merged.queue;
+    if (merged.firstAddedId) {
+      selectedQueueId = merged.firstAddedId;
+    }
+    await persistQueueState();
+
+    const fileDesc = valid.length === 1 ? `「${valid[0].name}」` : `${valid.length}개 파일`;
+    const baseNote = merged.unlinkedGlobalBase ? " · 파일마다 베이스가 달라 항목별 베이스로 합쳤어요" : "";
+    const failNote = failed.length ? ` · 읽지 못한 파일 ${failed.length}개(${failed.map((f) => f.name).join(", ")})` : "";
+    if (hadItemsBefore && resolvedMode === "append") {
+      setStatus(`대기열에 ${fileDesc} ${merged.addedCount}개 항목을 추가했어요. (전체 ${queueState.items.length}개)${baseNote}${failNote}`, failed.length ? "warn" : "ok");
+    } else {
+      setStatus(`대기열 ${fileDesc}을 가져왔어요. (${queueState.items.length}개)${baseNote}${failNote}`, failed.length ? "warn" : "ok");
+    }
+  }
+
+  async function importQueueFromFile(file) {
+    return importQueuesFromFiles(file ? [file] : [], { mode: "ask" });
   }
 
   // ---------------------------------------------------------------------------
@@ -9759,6 +9884,15 @@
     if (ui.queueAddButton) {
       ui.queueAddButton.disabled = running;
     }
+    if (ui.queueAppendTbButton) {
+      ui.queueAppendTbButton.disabled = running;
+    }
+    if (ui.queueAppendButton) {
+      ui.queueAppendButton.disabled = running;
+    }
+    if (ui.queueImportButton) {
+      ui.queueImportButton.disabled = running;
+    }
     if (ui.queueScanButton) {
       ui.queueScanButton.disabled = running || folderScanning || queueState.items.length === 0;
     }
@@ -10294,7 +10428,7 @@
 
     const item = getSelectedQueueItem();
     if (!item) {
-      body.innerHTML = '<div class="ias-list-empty">대기열이 비어 있어요.<br>위의 ＋를 누르면 지금 NovelAI 프롬프트가 한 줄 들어가요.<br>조합에서 한꺼번에 만들 수도 있어요.<br><br>모든 항목에 같이 넣을 베이스는 왼쪽 맨 위 <b>공통 베이스</b>를 눌러 고쳐요.</div>';
+      body.innerHTML = '<div class="ias-list-empty">대기열이 비어 있어요.<br>위의 <b>파일 추가</b>를 누르거나 대기열 JSON 파일 여러 개를 끌어다 놓아 한꺼번에 넣을 수 있어요.<br>＋를 누르면 지금 NovelAI 프롬프트가 한 줄 들어가고, 조합에서 만들 수도 있어요.<br><br>모든 항목에 같이 넣을 베이스는 왼쪽 맨 위 <b>공통 베이스</b>를 눌러 고쳐요.</div>';
       return;
     }
     const disabled = queueRun.active;
@@ -10713,6 +10847,40 @@
       }
       void reorderQueueItem(dragId, toIndex);
       dragId = null;
+    });
+  }
+
+  function enableQueueFileDrop() {
+    const pane = ui.queuePane;
+    if (!pane) return;
+    const isFileDrag = (event) => Array.from(event.dataTransfer?.types || []).includes("Files");
+    pane.addEventListener("dragover", (event) => {
+      if (!isFileDrag(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = queueRun.active ? "none" : "copy";
+      if (!queueRun.active) pane.dataset.filedrop = "true";
+    });
+    pane.addEventListener("dragleave", (event) => {
+      if (!pane.contains(event.relatedTarget)) {
+        delete pane.dataset.filedrop;
+      }
+    });
+    pane.addEventListener("drop", (event) => {
+      if (!isFileDrag(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      delete pane.dataset.filedrop;
+      if (queueRun.active) {
+        setStatus("대기열이 돌아가는 중이에요. 멈춘 뒤 넣어 주세요.", "warn");
+        return;
+      }
+      const files = Array.from(event.dataTransfer?.files || []).filter((f) => /\.json$/i.test(f.name) || f.type === "application/json");
+      if (!files.length) {
+        setStatus("대기열 JSON(.json) 파일을 끌어다 놓아 주세요.", "warn");
+        return;
+      }
+      void importQueuesFromFiles(files, { mode: "append" });
     });
   }
 
@@ -11420,7 +11588,7 @@
       
 
       /* ---- queue ---- */
-      
+      .ias-pane[data-pane="queue"][data-filedrop="true"], .ias-i2i-queue-group[data-filedrop="true"] { box-shadow: inset 0 0 0 2px var(--accent); border-radius: 8px; }
       .ias-queue-count { font-size: 12px; color: var(--text2); }
       
       
@@ -12060,6 +12228,7 @@
               </div>
 
               <div class="ias-tb-actions" data-for="queue">
+                <button class="ias-tb-text ias-queue-append-tb" type="button" title="대기열 JSON 파일을 하나 또는 여러 개 골라 지금 대기열 뒤에 이어서 추가해요">파일 추가</button>
                 <button class="ias-tb-text ias-queue-scan" type="button" title="다운로드/NovelAI 폴더를 스캔해 이미 뽑은 장수를 반영해요 (목표 장수가 찬 항목은 건너뛰어요)">폴더 스캔</button>
                 <button class="ias-tb-text ias-queue-select" type="button" aria-pressed="false" title="여러 항목을 골라서 한꺼번에 지워요">선택</button>
                 <button class="ias-tb-icon ias-queue-add" type="button" data-tour="queue-add" aria-label="지금 NovelAI 프롬프트로 항목 추가" title="지금 NovelAI 프롬프트로 항목 추가">${PLUS_ICON}</button>
@@ -12069,12 +12238,13 @@
                     <button class="ias-menu-item" type="button" role="menuitem" data-queue-view="bulk">이름 · 장수 한꺼번에 바꾸기…</button>
                     <label class="ias-menu-item ias-menu-check" role="menuitemcheckbox"><input class="ias-loop" type="checkbox"><span>끝나면 처음부터 반복</span></label>
                     <div class="ias-menu-sep" role="separator"></div>
+                    <button class="ias-menu-item ias-queue-append" type="button" role="menuitem">파일 더하기…</button>
                     <button class="ias-menu-item ias-queue-import" type="button" role="menuitem">가져오기…</button>
                     <button class="ias-menu-item ias-queue-export" type="button" role="menuitem">내보내기…</button>
                     <div class="ias-menu-sep" role="separator"></div>
                     <button class="ias-menu-item ias-queue-clear" type="button" role="menuitem" data-danger="true" disabled>대기열 비우기</button>
                   </div>
-                  <input class="ias-queue-import-file" type="file" accept="application/json,.json" hidden>
+                  <input class="ias-queue-import-file" type="file" accept="application/json,.json" multiple hidden>
                 </div>
                 <button class="ias-btn secondary small ias-queue-restart" type="button" hidden title="멈춘 곳은 잊고 1번째부터 다시 해요">처음부터</button>
                 <button class="ias-btn ias-tb-primary ias-queue-run" type="button" disabled data-tour="queue-run">${icon("play_arrow", 14)}<span>생성 시작</span></button>
@@ -12177,14 +12347,14 @@
                   </div>
                 </div>
                 <input class="ias-i2i-file" type="file" webkitdirectory directory multiple hidden>
-                <div class="ias-form-group">
+                <div class="ias-form-group ias-i2i-queue-group">
                   <div class="ias-form-row">
                     <span>프롬프트 대기열<small class="ias-i2i-queue-note">안 씀 · 그림에 든 프롬프트를 써요</small></span>
-                    <div class="ias-inline"><button class="ias-text-btn ias-i2i-queue-clear" type="button" hidden>빼기</button><button class="ias-btn secondary small ias-i2i-queue-pick" type="button">대기열 파일 고르기</button></div>
+                    <div class="ias-inline"><button class="ias-text-btn ias-i2i-queue-clear" type="button" hidden>빼기</button><button class="ias-btn secondary small ias-i2i-queue-append" type="button" hidden title="고른 프롬프트 대기열에 다른 대기열 파일을 더 합쳐요">파일 추가</button><button class="ias-btn secondary small ias-i2i-queue-pick" type="button" title="대기열 JSON 파일을 하나 또는 여러 개 한꺼번에 골라요">대기열 파일 고르기</button></div>
                   </div>
-                  <p class="ias-form-note">4.5 대기열 파일을 고르면 그림 파일 이름과 같은 제목의 항목을 찾아 그 항목의 베이스 · 부정 · 캐릭터 프롬프트로 i2i 해요. 아래 베이스 · 부정 칸은 맞는 항목이 없는 그림에만 써요. 페이지를 새로고침하면 다시 골라야 해요.</p>
+                  <p class="ias-form-note">4.5 대기열 파일(여러 개 선택 가능)을 고르면 그림 파일 이름과 같은 제목의 항목을 찾아 그 항목의 베이스 · 부정 · 캐릭터 프롬프트로 i2i 해요. 아래 베이스 · 부정 칸은 맞는 항목이 없는 그림에만 써요. 페이지를 새로고침하면 다시 골라야 해요.</p>
                 </div>
-                <input class="ias-i2i-queue-file" type="file" accept=".json,application/json" hidden>
+                <input class="ias-i2i-queue-file" type="file" accept=".json,application/json" multiple hidden>
 
                 <div class="ias-form-title">모델 · 강도</div>
                 <div class="ias-form-group">
@@ -12628,15 +12798,28 @@
     ui.queueClearButton.addEventListener("click", () => void clearQueue());
     ui.loopToggle.addEventListener("change", () => void toggleQueueLoop());
     ui.queueExportButton.addEventListener("click", exportQueue);
-    ui.queueImportButton.addEventListener("click", () => ui.queueImportFile?.click());
+    const openQueueFilePicker = (mode) => {
+      if (queueRun.active) {
+        setStatus("대기열이 돌아가는 중이에요. 멈춘 뒤 넣어 주세요.", "warn");
+        return;
+      }
+      queueImportMode = mode;
+      ui.queueImportFile?.click();
+    };
+    ui.queueAppendTbButton?.addEventListener("click", () => openQueueFilePicker("append"));
+    ui.queueAppendButton?.addEventListener("click", () => openQueueFilePicker("append"));
+    ui.queueImportButton.addEventListener("click", () => openQueueFilePicker("ask"));
     ui.queueImportFile.addEventListener("change", () => {
-      const file = ui.queueImportFile.files?.[0] || null;
+      const files = Array.from(ui.queueImportFile.files || []);
+      const mode = queueImportMode;
+      queueImportMode = "ask";
       ui.queueImportFile.value = "";
-      void importQueueFromFile(file);
+      void importQueuesFromFiles(files, { mode });
     });
 
     ui.queueList.addEventListener("click", handleQueueListClick);
     enableQueueDragSort();
+    enableQueueFileDrop();
     enableOrderChipDrag();
     enableGrabScroll(ui.queueList);
     panelShadow.querySelectorAll(".ias-scroll").forEach((el) => enableGrabScroll(el));
@@ -12873,6 +13056,9 @@
       i2iPane: panelShadow.querySelector(".ias-i2i-pane"),
       i2iModel: panelShadow.querySelector(".ias-i2i-model"),
       i2iFile: panelShadow.querySelector(".ias-i2i-file"),
+      i2iQueueGroup: panelShadow.querySelector(".ias-i2i-queue-group"),
+      i2iQueuePick: panelShadow.querySelector(".ias-i2i-queue-pick"),
+      i2iQueueAppend: panelShadow.querySelector(".ias-i2i-queue-append"),
       i2iQueueFile: panelShadow.querySelector(".ias-i2i-queue-file"),
       i2iQueueNote: panelShadow.querySelector(".ias-i2i-queue-note"),
       i2iQueueClear: panelShadow.querySelector(".ias-i2i-queue-clear"),
@@ -12963,7 +13149,9 @@
       autoPath: panelShadow.querySelector(".ias-auto-path"),
       autoButton: panelShadow.querySelector(".ias-auto"),
       queueCount: panelShadow.querySelector(".ias-queue-count"),
+      queuePane: panelShadow.querySelector('.ias-pane[data-pane="queue"]'),
       queueAddButton: panelShadow.querySelector(".ias-queue-add"),
+      queueAppendTbButton: panelShadow.querySelector(".ias-queue-append-tb"),
       queueScanButton: panelShadow.querySelector(".ias-queue-scan"),
       queueSelectButton: panelShadow.querySelector(".ias-queue-select"),
       queueList: panelShadow.querySelector(".ias-queue-list"),
@@ -12973,6 +13161,7 @@
       queueBulkButton: panelShadow.querySelector('[data-queue-view="bulk"]'),
       loopToggle: panelShadow.querySelector(".ias-loop"),
       queueExportButton: panelShadow.querySelector(".ias-queue-export"),
+      queueAppendButton: panelShadow.querySelector(".ias-queue-append"),
       queueImportButton: panelShadow.querySelector(".ias-queue-import"),
       queueImportFile: panelShadow.querySelector(".ias-queue-import-file"),
       queueClearButton: panelShadow.querySelector(".ias-queue-clear"),

@@ -332,6 +332,130 @@
     return { ok: true, queue: normalizeState(parsed.queue) };
   }
 
+  function materializeQueueItems(queue, seenIds, { bakeGlobal = true } = {}) {
+    const opts = queue.options || {};
+    const hasGlobalBase = bakeGlobal && Boolean(opts.useGlobalBase && String(opts.globalBase || "").trim());
+    const hasGlobalNeg = bakeGlobal && Boolean(opts.useGlobalBase && String(opts.globalBaseNegative || "").trim());
+    const out = [];
+    for (const raw of queue.items || []) {
+      const copy = cloneJson(raw);
+      if (hasGlobalBase) {
+        copy.basePrompt = effectiveBase(copy, opts);
+      }
+      if (hasGlobalNeg) {
+        copy.baseNegativePrompt = effectiveBaseNegative(copy, opts);
+      }
+      let nextId = copy.id ? String(copy.id) : "";
+      while (!nextId || seenIds.has(nextId)) {
+        nextId = generateId();
+      }
+      copy.id = nextId;
+      seenIds.add(nextId);
+      const item = normalizeItem(copy);
+      if (item) {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  function hasGlobalBaseConflict(activeOptions, otherQueue) {
+    const opts = activeOptions || {};
+    const gb = String(opts.globalBase || "").trim();
+    const gbn = String(opts.globalBaseNegative || "").trim();
+    if (!opts.useGlobalBase || (!gb && !gbn)) {
+      return false;
+    }
+    const otherOpts = otherQueue.options || {};
+    for (const item of otherQueue.items || []) {
+      const itemBase = effectiveBase(item, otherOpts).trim();
+      const itemNeg = effectiveBaseNegative(item, otherOpts).trim();
+      if ((gb && itemBase && itemBase !== gb) || (gbn && itemNeg && itemNeg !== gbn)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Merge one or more imported queues into currentState ("append" or "replace").
+  // Preserves item order across files, deduplicates colliding item IDs, and
+  // protects per-file global bases when merging queues with different bases.
+  function mergeQueues(currentState, importedQueues, { mode = "append" } = {}) {
+    const current = normalizeState(currentState);
+    const queues = (Array.isArray(importedQueues) ? importedQueues : [importedQueues])
+      .filter(Boolean)
+      .map((q) => normalizeState(q));
+    if (!queues.length) {
+      return { queue: current, addedCount: 0, firstAddedId: null, unlinkedGlobalBase: false };
+    }
+
+    const effectiveMode = mode === "replace" || current.items.length === 0 ? "replace" : "append";
+    const seenIds = new Set();
+
+    if (effectiveMode === "replace") {
+      if (queues.length === 1) {
+        const items = materializeQueueItems(queues[0], seenIds, { bakeGlobal: false });
+        const nextOptions = cloneJson(queues[0].options);
+        if (mode === "append" && current.items.length === 0) {
+          if (current.options.loop) nextOptions.loop = true;
+          if (current.options.runOrder === "turns") {
+            nextOptions.runOrder = "turns";
+            nextOptions.turnSize = current.options.turnSize;
+          }
+        }
+        return {
+          queue: normalizeState({ items, options: nextOptions }),
+          addedCount: items.length,
+          firstAddedId: items[0]?.id || null,
+          unlinkedGlobalBase: false,
+        };
+      }
+      const nextOptions = cloneJson(queues[0].options);
+      const conflict = queues.slice(1).some((q) => hasGlobalBaseConflict(nextOptions, q));
+      if (conflict) {
+        nextOptions.useGlobalBase = false;
+      }
+      if (mode === "append" && current.items.length === 0) {
+        if (current.options.loop) nextOptions.loop = true;
+        if (current.options.runOrder === "turns") {
+          nextOptions.runOrder = "turns";
+          nextOptions.turnSize = current.options.turnSize;
+        }
+      }
+      const allItems = [];
+      const mergedProgress = {};
+      for (const q of queues) {
+        allItems.push(...materializeQueueItems(q, seenIds, { bakeGlobal: true }));
+        Object.assign(mergedProgress, q.options?.progress || {});
+      }
+      nextOptions.progress = mergedProgress;
+      return {
+        queue: normalizeState({ items: allItems, options: nextOptions }),
+        addedCount: allItems.length,
+        firstAddedId: allItems[0]?.id || null,
+        unlinkedGlobalBase: conflict,
+      };
+    }
+
+    // Append onto non-empty current queue
+    const conflict = queues.some((q) => hasGlobalBaseConflict(current.options, q));
+    const existingItems = materializeQueueItems(current, seenIds, { bakeGlobal: conflict });
+    const addedItems = [];
+    for (const q of queues) {
+      addedItems.push(...materializeQueueItems(q, seenIds, { bakeGlobal: true }));
+    }
+    const nextOptions = cloneJson(current.options);
+    if (conflict) {
+      nextOptions.useGlobalBase = false;
+    }
+    return {
+      queue: normalizeState({ items: [...existingItems, ...addedItems], options: nextOptions }),
+      addedCount: addedItems.length,
+      firstAddedId: addedItems[0]?.id || null,
+      unlinkedGlobalBase: conflict,
+    };
+  }
+
   function sanitizeFileName(value, fallback = "image") {
     const safe = String(value == null ? "" : value)
       .replace(/[\\/:*?"<>|]/g, "_")
@@ -541,6 +665,7 @@
     normalizeTitle,
     progressKeys,
     parseExportEnvelope,
+    mergeQueues,
     sanitizeFileName,
   };
 
