@@ -157,12 +157,56 @@
     return "";
   }
 
+  const REF_MODES = new Set(["character&style", "character", "style", "outfit"]);
+
+  function normalizeReferenceEntry(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = String(raw.id || "").trim();
+    const dataUrl = raw.dataUrl ? String(raw.dataUrl) : "";
+    const b64 = raw.b64 ? String(raw.b64) : "";
+    const path = raw.path ? String(raw.path).trim() : "";
+    if (!id && !dataUrl && !b64 && !path) return null;
+    const modeRaw = String(raw.mode || "character&style").trim().toLowerCase();
+    const stNum = Number(raw.strength);
+    const fdNum = Number(raw.fidelity);
+    const out = {
+      id: id || `ref_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      name: String(raw.name || (path ? path.split(/[\\/]/).pop() : "레퍼런스")).trim().slice(0, 80) || "레퍼런스",
+      enabled: raw.enabled !== false,
+      mode: REF_MODES.has(modeRaw) ? modeRaw : "character&style",
+      strength: Number.isFinite(stNum) ? Math.min(1, Math.max(0.05, Math.round(stNum * 100) / 100)) : 1,
+      fidelity: Number.isFinite(fdNum) ? Math.min(1, Math.max(0, Math.round(fdNum * 100) / 100)) : 1,
+    };
+    if (raw.thumb) out.thumb = String(raw.thumb);
+    if (dataUrl) out.dataUrl = dataUrl;
+    if (b64) out.b64 = b64;
+    if (path) out.path = path;
+    return out;
+  }
+
+  function normalizeReferences(list, maxCount = 8) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    for (const raw of list) {
+      if (out.length >= maxCount) break;
+      const entry = normalizeReferenceEntry(raw);
+      if (entry) out.push(entry);
+    }
+    return out;
+  }
+
+  function withReferences(item, list) {
+    const refs = normalizeReferences(list);
+    if (refs.length) item.references = refs;
+    return item;
+  }
+
   function withSettings(item, value) {
     return Object.assign(item, normalizeSettings(value));
   }
 
   function createItem(options = {}) {
-    return withSettings(withAxes(withFolderName({
+    return withReferences(withSettings(withAxes(withFolderName({
       id: generateId(options.id),
       title: normalizeTitle(options.title),
       basePrompt: normalizePrompt(options.basePrompt),
@@ -170,7 +214,7 @@
       characterPrompt: normalizePrompt(options.characterPrompt),
       negativePrompt: normalizePrompt(options.negativePrompt),
       count: normalizeCount(options.count),
-    }, options.folderName), options.axes), options);
+    }, options.folderName), options.axes), options), options.references);
   }
 
   // Expand a naming pattern. Tokens: {n} 1-based index, {nn} zero-padded to 2,
@@ -224,7 +268,7 @@
     if (!hasTitle && !hasBase && !hasChar) {
       return null;
     }
-    return withSettings(withAxes(withFolderName({
+    return withReferences(withSettings(withAxes(withFolderName({
       id: generateId(value.id),
       title: normalizeTitle(value.title),
       basePrompt: normalizePrompt(basePrompt),
@@ -232,7 +276,7 @@
       characterPrompt: normalizePrompt(characterPrompt),
       negativePrompt: normalizePrompt(value.negativePrompt),
       count: normalizeCount(value.count),
-    }, value.folderName), value.axes), value);
+    }, value.folderName), value.axes), value), value.references);
   }
 
   function normalizeState(value) {
@@ -263,6 +307,8 @@
         runOrder: options.runOrder === "turns" ? "turns" : "each",
         turnSize: [1, 3, 5, 10, 20].includes(Number(options.turnSize)) ? Number(options.turnSize) : 5,
         charSort: ["asc", "desc"].includes(options.charSort) ? options.charSort : "",
+        useAutoReferences: Boolean(options.useAutoReferences),
+        references: normalizeReferences(options.references),
       },
     };
   }
@@ -644,6 +690,8 @@
     buildSaveFolder,
     normalizeSettings,
     normalizeSeed,
+    normalizeReferenceEntry,
+    normalizeReferences,
     RESOLUTIONS,
     QUEUE_MODELS,
     normalizeModel,

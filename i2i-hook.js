@@ -71,6 +71,67 @@
     "controlnet_condition", "controlnet_model", "controlnet_strength",
   ];
 
+  const REF_FIELDS = [
+    "director_reference_images",
+    "director_reference_descriptions",
+    "director_reference_information_extracted",
+    "director_reference_strength_values",
+    "director_reference_secondary_strength_values",
+    "director_reference_images_cached",
+    "director_reference_image_cache_secret_keys",
+  ];
+  const REF_FIELD_SET = new Set(REF_FIELDS);
+  const VALID_REF_MODES = new Set(["character&style", "character", "style", "outfit"]);
+
+  function applyReferencesToParams(params, family, refMeta, { multipart = false } = {}) {
+    if (!Array.isArray(refMeta) || !refMeta.length) return 0;
+    if (family !== "v5" && family !== "v4.5") return 0;
+    const maxRefs = family === "v5" ? 8 : 6;
+    const slice = refMeta.slice(0, maxRefs);
+    if (!slice.length) return 0;
+
+    for (const key of REF_FIELDS) delete params[key];
+
+    const imgs = [];
+    const descs = [];
+    const extracted = [];
+    const strengths = [];
+    const secStrengths = [];
+    const cacheKeys = [];
+
+    for (let i = 0; i < slice.length; i += 1) {
+      const r = slice[i] || {};
+      let mode = String(r.mode || "character&style").trim().toLowerCase();
+      if (!VALID_REF_MODES.has(mode)) mode = "character&style";
+      if (mode === "outfit" && family !== "v5") mode = "character&style";
+      const stNum = Number(r.strength);
+      const fdNum = Number(r.fidelity);
+      const st = Number.isFinite(stNum) ? Math.min(1, Math.max(0.05, Math.round(stNum * 100) / 100)) : 1;
+      const fd = Number.isFinite(fdNum) ? Math.min(1, Math.max(0, Math.round(fdNum * 100) / 100)) : 1;
+      const sec = Math.round((1 - fd) * 100) / 100;
+
+      imgs.push(multipart ? `director_reference_image_${i}` : String(r.imageBase64 || ""));
+      if (multipart) cacheKeys.push(String(r.cacheKey || ""));
+      descs.push({
+        caption: { base_caption: mode, char_captions: [] },
+        legacy_uc: false,
+      });
+      extracted.push(1);
+      strengths.push(st);
+      secStrengths.push(sec);
+    }
+
+    params.director_reference_images = imgs;
+    params.director_reference_descriptions = descs;
+    params.director_reference_information_extracted = extracted;
+    params.director_reference_strength_values = strengths;
+    params.director_reference_secondary_strength_values = secStrengths;
+    if (multipart) {
+      params.director_reference_image_cache_secret_keys = cacheKeys;
+    }
+    return imgs.length;
+  }
+
   // spec.record: { prompt, negative, characters[{prompt, negative, center}],
   // useCoords, useOrder, legacyUc, seed, steps, scale, cfgRescale, sampler,
   // noiseSchedule, width, height } — the values NovelAI wrote into the
@@ -78,7 +139,7 @@
   // Undesired Content preset NovelAI's screen added, so the screen must not
   // add them again (qualityToggle off, preset "none").
   // spec.options: { variety: "off" | "screen", ucPreset: value for "none" }
-  function replayRequest(request, params, spec, family) {
+  function replayRequest(request, params, spec, family, { multipart = false, refMeta = null } = {}) {
     const r = spec.record || {};
     const opt = spec.options || {};
     let chars = Array.isArray(r.characters) ? r.characters.filter((c) => c && (c.prompt || c.negative)) : [];
@@ -129,16 +190,22 @@
     if (r.noiseSchedule) params.noise_schedule = String(r.noiseSchedule);
     if (isFiniteNumber(r.seed)) params.seed = Math.max(0, Math.floor(r.seed)) % 4294967296;
     params.n_samples = 1;
-    for (const key of PICTURE_FIELDS) delete params[key];
+    const hasCustomRefs = Array.isArray(refMeta) && refMeta.length > 0;
+    const keepScreenRefs = Boolean(opt.keepScreenRefs) && !hasCustomRefs;
+    for (const key of PICTURE_FIELDS) {
+      if (keepScreenRefs && REF_FIELD_SET.has(key)) continue;
+      delete params[key];
+    }
+    const appliedRefs = hasCustomRefs ? applyReferencesToParams(params, family, refMeta, { multipart }) : 0;
     // Variety+ is not in the record: off unless the panel says keep the screen's
     if (opt.variety !== "screen") params.skip_cfg_above_sigma = null;
-    return { request, model: request.model, family, droppedCharacters: dropped, replay: true };
+    return { request, model: request.model, family, droppedCharacters: dropped, replay: true, references: appliedRefs };
   }
 
   // template: NovelAI's request object ({ input, model, action, parameters }).
   // spec: what the panel armed (see content.js buildI2ISpec).
   // Returns { request, model, family, error? }. Never mutates `template`.
-  function transformRequest(template, spec, { multipart = false } = {}) {
+  function transformRequest(template, spec, { multipart = false, refMeta = null } = {}) {
     const request = JSON.parse(JSON.stringify(template || {}));
     const params = request.parameters && typeof request.parameters === "object" ? request.parameters : (request.parameters = {});
     const screenModel = String(request.model || "").replace(/-inpainting$/, "");
@@ -162,7 +229,7 @@
     const family = modelFamily(request.model);
     let dropped = 0;
 
-    // 대기열 settings only (steps / guidance): a normal picture, nothing else changes
+    // 대기열 / 바로 생성 settings (+ optional reference images): a normal picture
     if (spec.mode === "settings") {
       const st = spec.settings || {};
       if (isFiniteNumber(st.steps) && !/-medium$/.test(request.model)) params.steps = st.steps;
@@ -176,11 +243,14 @@
         params.seed = Math.max(0, Math.floor(st.seed)) % 4294967296;
         if ("extra_noise_seed" in params) params.extra_noise_seed = params.seed;
       }
-      return { request, model: request.model, family, droppedCharacters: 0 };
+      const appliedRefs = (Array.isArray(refMeta) && refMeta.length)
+        ? applyReferencesToParams(params, family, refMeta, { multipart })
+        : 0;
+      return { request, model: request.model, family, droppedCharacters: 0, references: appliedRefs };
     }
 
     // 보관함 기록으로 다시 생성: a plain picture made from one record
-    if (spec.mode === "replay") return replayRequest(request, params, spec, family);
+    if (spec.mode === "replay") return replayRequest(request, params, spec, family, { multipart, refMeta });
 
     // ---- prompts (only when the picture carried NovelAI data) ----
     const p = spec.prompt;
@@ -286,11 +356,14 @@
       params.image = spec.imageBase64 || "";
       delete params.image_cache_secret_key;
     }
-    return { request, model: request.model, family, droppedCharacters: dropped };
+    const appliedRefs = (Array.isArray(refMeta) && refMeta.length)
+      ? applyReferencesToParams(params, family, refMeta, { multipart })
+      : 0;
+    return { request, model: request.model, family, droppedCharacters: dropped, references: appliedRefs };
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { transformRequest, modelFamily, editPrompt, PICTURE_FIELDS };
+    module.exports = { transformRequest, applyReferencesToParams, modelFamily, editPrompt, PICTURE_FIELDS, REF_FIELDS };
   }
   if (typeof window === "undefined" || !root.fetch) return;
   if (root[TAG + "Installed"]) return;
@@ -325,7 +398,14 @@
     if (data.type === "ping") {
       reply({ type: "pong", id: data.id });
     } else if (data.type === "arm") {
-      armed = { id: data.id, spec: data.spec || {}, png: data.png || null, sent: 0, until: Date.now() + GUARD_MS };
+      armed = {
+        id: data.id,
+        spec: data.spec || {},
+        png: data.png || null,
+        refs: Array.isArray(data.refs) ? data.refs : [],
+        sent: 0,
+        until: Date.now() + GUARD_MS,
+      };
       if (data.spec?.mode !== "settings") guardUntil = Date.now() + GUARD_MS;
       reply({ type: "armed", id: data.id });
     } else if (data.type === "touch") {
@@ -356,11 +436,41 @@
     return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
   }
 
+  async function buildRefMeta(refs, multipart) {
+    if (!Array.isArray(refs) || !refs.length) return [];
+    const out = [];
+    for (const r of refs) {
+      if (!r || !r.png) continue;
+      if (multipart) {
+        out.push({
+          mode: r.mode,
+          strength: r.strength,
+          fidelity: r.fidelity,
+          cacheKey: await sha256Hex(r.png),
+          png: r.png,
+        });
+      } else {
+        out.push({
+          mode: r.mode,
+          strength: r.strength,
+          fidelity: r.fidelity,
+          imageBase64: bytesToBase64(r.png),
+        });
+      }
+    }
+    return out;
+  }
+
+  function isRefFormPart(name) {
+    return /^director_reference_image_\d+$/.test(String(name || ""));
+  }
+
   // Returns a new body, or throws { refuse: message } to stop the request.
   async function rewriteBody(body, job) {
     if (typeof body === "string") {
       const template = JSON.parse(body);
-      const result = transformRequest(template, { ...job.spec, imageBase64: bytesToBase64(job.png) }, { multipart: false });
+      const refMeta = await buildRefMeta(job.refs, false);
+      const result = transformRequest(template, { ...job.spec, imageBase64: bytesToBase64(job.png) }, { multipart: false, refMeta });
       if (result.error) throw { refuse: result.message, result };
       return { body: JSON.stringify(result.request), result };
     }
@@ -370,13 +480,19 @@
       const text = typeof part === "string" ? part : await part.text();
       const template = JSON.parse(text);
       const cacheKey = await sha256Hex(job.png);
-      const result = transformRequest(template, { ...job.spec, cacheKey }, { multipart: true });
+      const refMeta = await buildRefMeta(job.refs, true);
+      const result = transformRequest(template, { ...job.spec, cacheKey }, { multipart: true, refMeta });
       if (result.error) throw { refuse: result.message, result };
       const next = new FormData();
       // pictures first, then the request — the order NovelAI's page uses
       next.append("image", new Blob([job.png], { type: "image/png" }), "blob");
+      const usedRefs = Math.min(refMeta.length, result.references || 0);
+      for (let i = 0; i < usedRefs; i += 1) {
+        next.append(`director_reference_image_${i}`, new Blob([refMeta[i].png], { type: "image/png" }), "blob");
+      }
       for (const [name, value] of body.entries()) {
         if (name === "request" || name === "image" || name === "mask") continue;
+        if (refMeta.length > 0 && isRefFormPart(name)) continue;
         if (typeof value === "string") next.append(name, value);
         else next.append(name, value, value.name || "blob");
       }
@@ -390,53 +506,77 @@
     throw new Error(`unknown body type: ${Object.prototype.toString.call(body)}`);
   }
 
-  async function rewriteSettings(body, spec) {
-    if (typeof body === "string") return JSON.stringify(transformRequest(JSON.parse(body), spec).request);
+  async function rewriteSettings(body, spec, refs = []) {
+    if (typeof body === "string") {
+      const refMeta = await buildRefMeta(refs, false);
+      const result = transformRequest(JSON.parse(body), spec, { multipart: false, refMeta });
+      return { body: JSON.stringify(result.request), result };
+    }
     if (body instanceof FormData) {
       const part = body.get("request");
       const text = typeof part === "string" ? part : await part.text();
-      const request = transformRequest(JSON.parse(text), spec).request;
+      const refMeta = await buildRefMeta(refs, true);
+      const result = transformRequest(JSON.parse(text), spec, { multipart: true, refMeta });
       const next = new FormData();
+      const usedRefs = Math.min(refMeta.length, result.references || 0);
+      for (let i = 0; i < usedRefs; i += 1) {
+        next.append(`director_reference_image_${i}`, new Blob([refMeta[i].png], { type: "image/png" }), "blob");
+      }
       for (const [name, value] of body.entries()) {
-        if (name === "request") next.append("request", new Blob([JSON.stringify(request)], { type: "application/json" }), "blob");
-        else if (typeof value === "string") next.append(name, value);
+        if (name === "request") continue;
+        if (refMeta.length > 0 && isRefFormPart(name)) continue;
+        if (typeof value === "string") next.append(name, value);
         else next.append(name, value, value.name || "blob");
       }
-      return next;
+      next.append("request", new Blob([JSON.stringify(result.request)], { type: "application/json" }), "blob");
+      return { body: next, result };
     }
-    if (body instanceof Blob) return new Blob([await rewriteSettings(await body.text(), spec)], { type: body.type || "application/json" });
+    if (body instanceof Blob) {
+      const out = await rewriteSettings(await body.text(), spec, refs);
+      return { body: new Blob([out.body], { type: body.type || "application/json" }), result: out.result };
+    }
     throw new Error("unknown body type");
   }
 
-  // 보관함 재생성: the whole request comes from the record. Multipart (V5)
-  // keeps only the request part: any picture / vibe part the screen added
-  // would change the picture.
-  async function rewriteReplay(body, spec) {
-    const run = (text) => {
+  // 보관함 재생성: the whole request comes from the record (+ optional reference override).
+  async function rewriteReplay(body, spec, refs = []) {
+    const run = (text, multipart, refMeta) => {
       const template = JSON.parse(text);
-      const result = transformRequest(template, spec);
+      const result = transformRequest(template, spec, { multipart, refMeta });
       if (result.error) throw { refuse: result.message, result };
       return { template, result };
     };
     if (typeof body === "string") {
-      const { template, result } = run(body);
+      const refMeta = await buildRefMeta(refs, false);
+      const { template, result } = run(body, false, refMeta);
       return { body: JSON.stringify(result.request), result, template };
     }
     if (body instanceof FormData) {
       const part = body.get("request");
       if (!part) throw new Error("multipart without a request part");
-      const { template, result } = run(typeof part === "string" ? part : await part.text());
+      const refMeta = await buildRefMeta(refs, true);
+      const { template, result } = run(typeof part === "string" ? part : await part.text(), true, refMeta);
       const next = new FormData();
-      const kept = [];
+      const usedRefs = Math.min(refMeta.length, result.references || 0);
+      for (let i = 0; i < usedRefs; i += 1) {
+        next.append(`director_reference_image_${i}`, new Blob([refMeta[i].png], { type: "image/png" }), "blob");
+      }
+      const keepScreenRefs = Boolean(spec.options?.keepScreenRefs) && !refMeta.length;
+      const dropped = [];
       for (const [name, value] of body.entries()) {
         if (name === "request") continue;
-        kept.push(name);
+        if (keepScreenRefs && isRefFormPart(name)) {
+          if (typeof value === "string") next.append(name, value);
+          else next.append(name, value, value.name || "blob");
+          continue;
+        }
+        dropped.push(name);
       }
       next.append("request", new Blob([JSON.stringify(result.request)], { type: "application/json" }), "blob");
-      return { body: next, result, template, droppedParts: kept };
+      return { body: next, result, template, droppedParts: dropped };
     }
     if (body instanceof Blob) {
-      const out = await rewriteReplay(await body.text(), spec);
+      const out = await rewriteReplay(await body.text(), spec, refs);
       return { ...out, body: new Blob([out.body], { type: body.type || "application/json" }) };
     }
     throw new Error(`unknown body type: ${Object.prototype.toString.call(body)}`);
@@ -464,6 +604,7 @@
       noise: params.noise,
       characters: (params.v4_prompt?.caption?.char_captions || []).length,
       droppedCharacters: result.droppedCharacters || 0,
+      references: result.references || 0,
     };
   }
 
@@ -485,7 +626,7 @@
     job.sent += 1;
     if (spec.mode === "replay") {
       try {
-        const { body: next, result, template, droppedParts } = await rewriteReplay(body, spec);
+        const { body: next, result, template, droppedParts } = await rewriteReplay(body, spec, job.refs || []);
         if (spec.dryRun) {
           // 요청 미리보기: show what would go out, send nothing
           reply({ type: "dry", id: job.id, template: shrink(template), request: shrink(result.request), droppedParts: droppedParts || [] });
@@ -509,8 +650,8 @@
     }
     if (spec.mode === "settings") {
       try {
-        const next = await rewriteSettings(body, spec);
-        reply({ type: "settings-applied", id: job.id, info: spec.settings });
+        const { body: next, result } = await rewriteSettings(body, spec, job.refs || []);
+        reply({ type: "settings-applied", id: job.id, info: { ...(spec.settings || {}), references: result?.references || 0 } });
         return next;
       } catch (error) {
         reply({ type: "settings-failed", id: job.id, message: String(error?.message || error) });
