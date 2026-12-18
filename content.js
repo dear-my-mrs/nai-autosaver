@@ -143,6 +143,20 @@
     ["outfit", "의상(V5)"],
   ];
 
+  function normalizeRefsInPlace(arr, maxCount = 8) {
+    if (!Array.isArray(arr)) return [];
+    const norm = Store.normalizeReferences(arr, maxCount);
+    arr.splice(0, arr.length, ...norm);
+    return arr;
+  }
+
+  function withIdbTimeout(promise, ms = 1200) {
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("IndexedDB timeout")), ms)),
+    ]);
+  }
+
   function openRefDb() {
     if (!refDbPromise) {
       refDbPromise = new Promise((resolve, reject) => {
@@ -154,14 +168,29 @@
               db.createObjectStore("blobs", { keyPath: "id" });
             }
           };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => reject(req.error);
+          req.onsuccess = () => {
+            const db = req.result;
+            db.onversionchange = () => {
+              try { db.close(); } catch (_) {}
+              refDbPromise = null;
+            };
+            resolve(db);
+          };
+          req.onerror = () => {
+            refDbPromise = null;
+            reject(req.error);
+          };
+          req.onblocked = () => {
+            refDbPromise = null;
+            reject(new Error("IndexedDB blocked"));
+          };
         } catch (error) {
+          refDbPromise = null;
           reject(error);
         }
       });
     }
-    return refDbPromise;
+    return withIdbTimeout(refDbPromise, 1200);
   }
 
   async function putRefBlob(id, pngBuffer, name = "") {
@@ -169,12 +198,12 @@
     refMemCache.set(id, pngBuffer);
     try {
       const db = await openRefDb();
-      await new Promise((resolve, reject) => {
+      await withIdbTimeout(new Promise((resolve, reject) => {
         const t = db.transaction("blobs", "readwrite");
         t.objectStore("blobs").put({ id, png: pngBuffer, name, updatedAt: Date.now() });
         t.oncomplete = () => resolve();
         t.onerror = () => reject(t.error);
-      });
+      }), 1500);
     } catch (error) {
       void error;
     }
@@ -185,12 +214,12 @@
     if (refMemCache.has(id)) return refMemCache.get(id);
     try {
       const db = await openRefDb();
-      const rec = await new Promise((resolve, reject) => {
+      const rec = await withIdbTimeout(new Promise((resolve, reject) => {
         const t = db.transaction("blobs", "readonly");
         const r = t.objectStore("blobs").get(id);
         r.onsuccess = () => resolve(r.result || null);
         r.onerror = () => reject(r.error);
-      });
+      }), 1500);
       if (rec && rec.png) {
         refMemCache.set(id, rec.png);
         return rec.png;
@@ -214,11 +243,40 @@
     return await new Promise((resolve) => canvas.toBlob(resolve, type, quality));
   }
 
-  async function fitReferenceCanvasBytes(blob) {
-    const bitmap = await createImageBitmap(blob);
+  async function decodeImageSource(blob) {
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bmp = await createImageBitmap(blob);
+        return { source: bmp, width: bmp.width, height: bmp.height, cleanup: () => bmp.close?.() };
+      } catch (error) {
+        void error;
+      }
+    }
+    const objUrl = URL.createObjectURL(blob);
     try {
-      const w = Math.max(1, bitmap.width);
-      const h = Math.max(1, bitmap.height);
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("이미지 디코딩 실패"));
+        el.src = objUrl;
+      });
+      return {
+        source: img,
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        cleanup: () => URL.revokeObjectURL(objUrl),
+      };
+    } catch (error) {
+      URL.revokeObjectURL(objUrl);
+      throw error;
+    }
+  }
+
+  async function fitReferenceCanvasBytes(blob) {
+    const decoded = await decodeImageSource(blob);
+    try {
+      const w = Math.max(1, decoded.width);
+      const h = Math.max(1, decoded.height);
       const ratio = w / h;
       let cw = 1472;
       let ch = 1472;
@@ -232,7 +290,7 @@
       const ctx = canvas.getContext("2d");
       ctx.fillStyle = "#000000";
       ctx.fillRect(0, 0, cw, ch);
-      ctx.drawImage(bitmap, Math.floor((cw - nw) / 2), Math.floor((ch - nh) / 2), nw, nh);
+      ctx.drawImage(decoded.source, Math.floor((cw - nw) / 2), Math.floor((ch - nh) / 2), nw, nh);
       const pngBlob = await canvasToBlob(canvas, "image/png");
       const png = await pngBlob.arrayBuffer();
 
@@ -240,17 +298,23 @@
       const tw = Math.max(1, Math.round(w * tScale));
       const th = Math.max(1, Math.round(h * tScale));
       const tCanvas = makeCanvas(tw, th);
-      tCanvas.getContext("2d").drawImage(bitmap, 0, 0, tw, th);
-      const thumbBlob = await canvasToBlob(tCanvas, "image/webp", 0.82);
+      tCanvas.getContext("2d").drawImage(decoded.source, 0, 0, tw, th);
+      let thumbBlob = null;
+      try {
+        thumbBlob = await canvasToBlob(tCanvas, "image/webp", 0.82);
+      } catch (_) {}
+      if (!thumbBlob) {
+        thumbBlob = await canvasToBlob(tCanvas, "image/png");
+      }
       const thumb = await blobToDataUrl(thumbBlob);
       return { png, thumb, width: cw, height: ch };
     } finally {
-      bitmap.close?.();
+      decoded.cleanup?.();
     }
   }
 
   async function ingestRefFileOrBlob(blob, rawName = "레퍼런스") {
-    const cleanName = String(rawName || "레퍼런스").replace(/\.(png|webp|jpe?g)$/i, "").trim().slice(0, 80) || "레퍼런스";
+    const cleanName = String(rawName || "레퍼런스").replace(/\.(png|webp|jpe?g|jfif|bmp)$/i, "").trim().slice(0, 80) || "레퍼런스";
     const id = `ref_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
     const fit = await fitReferenceCanvasBytes(blob);
     await putRefBlob(id, fit.png, cleanName);
@@ -265,32 +329,22 @@
     });
   }
 
-  async function pickReferenceFilesInto(targetArr, maxCount = 8) {
+  function isImageLikeFile(file) {
+    if (!file) return false;
+    if (typeof file.type === "string" && file.type.startsWith("image/")) return true;
+    return /\.(png|webp|jpe?g|jfif|bmp)$/i.test(String(file.name || ""));
+  }
+
+  async function ingestRefFilesInto(fileList, targetArr, maxCount = 8) {
     if (!Array.isArray(targetArr)) return 0;
+    const files = Array.from(fileList || []).filter(isImageLikeFile);
+    if (!files.length) return 0;
     if (targetArr.length >= maxCount) {
       setStatus(`레퍼런스 이미지는 최대 ${maxCount}장까지 넣을 수 있어요.`, "warn");
       return 0;
     }
-    const files = await new Promise((resolve) => {
-      const inp = document.createElement("input");
-      inp.type = "file";
-      inp.accept = "image/png,image/webp,image/jpeg,.png,.webp,.jpg,.jpeg";
-      inp.multiple = true;
-      inp.hidden = true;
-      let done = false;
-      const finish = (list) => {
-        if (done) return;
-        done = true;
-        inp.remove();
-        resolve(list);
-      };
-      inp.addEventListener("change", () => finish(Array.from(inp.files || [])));
-      inp.addEventListener("cancel", () => finish([]));
-      (panelShadow || document.documentElement).append(inp);
-      inp.click();
-    });
-    if (!files.length) return 0;
     let added = 0;
+    let lastErr = "";
     for (const file of files) {
       if (targetArr.length >= maxCount) break;
       try {
@@ -300,10 +354,58 @@
           added += 1;
         }
       } catch (error) {
-        logEvent("warn", `레퍼런스 이미지 읽기 실패: ${file.name}`, error?.message || String(error));
+        lastErr = error?.message || String(error);
+        logEvent("warn", `레퍼런스 이미지 읽기 실패: ${file.name}`, lastErr);
       }
     }
+    if (!added && lastErr) {
+      setStatus(`레퍼런스 이미지를 읽지 못했어요: ${lastErr}`, "error");
+    }
     return added;
+  }
+
+  let pendingRefFileResolver = null;
+
+  async function pickReferenceFilesInto(targetArr, maxCount = 8) {
+    if (!Array.isArray(targetArr)) return 0;
+    if (targetArr.length >= maxCount) {
+      setStatus(`레퍼런스 이미지는 최대 ${maxCount}장까지 넣을 수 있어요.`, "warn");
+      return 0;
+    }
+    let files = [];
+    if (ui.refFile) {
+      if (pendingRefFileResolver) {
+        const prev = pendingRefFileResolver;
+        pendingRefFileResolver = null;
+        prev([]);
+      }
+      files = await new Promise((resolve) => {
+        pendingRefFileResolver = resolve;
+        ui.refFile.value = "";
+        ui.refFile.click();
+      });
+    } else {
+      files = await new Promise((resolve) => {
+        const inp = document.createElement("input");
+        inp.type = "file";
+        inp.accept = "image/png,image/webp,image/jpeg,image/*,.png,.webp,.jpg,.jpeg";
+        inp.multiple = true;
+        inp.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;pointer-events:none;";
+        let done = false;
+        const finish = (list) => {
+          if (done) return;
+          done = true;
+          setTimeout(() => inp.remove(), 200);
+          resolve(list);
+        };
+        inp.addEventListener("change", () => finish(Array.from(inp.files || [])));
+        inp.addEventListener("cancel", () => finish([]));
+        (ui.shell || document.body || document.documentElement).append(inp);
+        inp.click();
+      });
+    }
+    if (!files.length) return 0;
+    return await ingestRefFilesInto(files, targetArr, maxCount);
   }
 
   async function addCurrentScreenImageAsRef(targetArr, maxCount = 8) {
@@ -423,10 +525,51 @@
       : "바로 생성 레퍼런스 공유 켜짐 · 지금 바로 생성 탭에 켜진 레퍼런스가 없어요.";
   }
 
+  function bindRefDropZone(dropZone) {
+    if (!dropZone || dropZone._iasRefDropBound) return;
+    dropZone._iasRefDropBound = true;
+    const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes("Files");
+    dropZone.addEventListener("dragover", (event) => {
+      const ctx = dropZone._iasRefCtx;
+      if (!ctx || !hasFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = ctx.disabled ? "none" : "copy";
+      if (!ctx.disabled) dropZone.dataset.filedrop = "true";
+    });
+    dropZone.addEventListener("dragleave", (event) => {
+      if (!dropZone.contains(event.relatedTarget)) {
+        delete dropZone.dataset.filedrop;
+      }
+    });
+    dropZone.addEventListener("drop", async (event) => {
+      const ctx = dropZone._iasRefCtx;
+      if (!ctx || !hasFiles(event)) return;
+      const imgFiles = Array.from(event.dataTransfer?.files || []).filter(isImageLikeFile);
+      if (!imgFiles.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      delete dropZone.dataset.filedrop;
+      if (ctx.disabled) {
+        setStatus("생성 중에는 레퍼런스 이미지를 바꿀 수 없어요.", "warn");
+        return;
+      }
+      const added = await ingestRefFilesInto(imgFiles, ctx.list, 8);
+      if (added > 0) {
+        renderRefListUI(ctx.container, ctx.list, ctx.onChange, ctx.opts);
+        ctx.onChange?.();
+        setStatus(`레퍼런스 이미지 ${added}장을 넣었어요.`, "ok");
+      }
+    });
+  }
+
   function renderRefListUI(container, refsArr, onChange, opts = {}) {
     if (!container) return;
     const list = Array.isArray(refsArr) ? refsArr : [];
     const disabled = Boolean(opts.disabled);
+    const dropZone = container.closest(".ias-qref-box, .ias-combo-ref-box, .ias-form-group") || container;
+    dropZone._iasRefCtx = { container, list, onChange, opts, disabled };
+    bindRefDropZone(dropZone);
     if (opts.clearBtn) opts.clearBtn.hidden = list.length === 0 || disabled;
     if (!list.length) {
       const msg = opts.inheritedText || opts.emptyText || "지정된 레퍼런스 이미지가 없어요.";
@@ -7984,7 +8127,8 @@
     ui.comboInspector.innerHTML = html;
     if (type === "char" && genState.chars[index]) {
       const ch = genState.chars[index];
-      ch.references = Store.normalizeReferences(ch.references);
+      if (!Array.isArray(ch.references)) ch.references = [];
+      normalizeRefsInPlace(ch.references);
       const refHost = ui.comboInspector.querySelector(".ias-combo-ref-list");
       const clearBtn = ui.comboInspector.querySelector(".ias-combo-ref-clear");
       const linkedNames = [ch.ref, ...(ch.members || []).map((m) => m.ref)].map((v) => String(v || "").trim()).filter(Boolean);
@@ -8143,17 +8287,24 @@
     const comboRefAct = target.closest("[data-combo-ref]")?.dataset.comboRef;
     if (comboRefAct && genSelection.type === "char" && genState.chars[genSelection.index]) {
       const ch = genState.chars[genSelection.index];
-      ch.references = Store.normalizeReferences(ch.references);
+      if (!Array.isArray(ch.references)) ch.references = [];
+      normalizeRefsInPlace(ch.references);
       if (comboRefAct === "clear") {
-        ch.references = [];
+        ch.references.length = 0;
         comboChanged({ inspector: true });
       } else if (comboRefAct === "add") {
         void pickReferenceFilesInto(ch.references, 8).then((added) => {
-          if (added > 0) comboChanged({ inspector: true });
+          if (added > 0) {
+            comboChanged({ inspector: true });
+            setStatus(`캐릭터 레퍼런스 ${added}장을 넣었어요.`, "ok");
+          }
         });
       } else if (comboRefAct === "cur") {
         void addCurrentScreenImageAsRef(ch.references, 8).then((added) => {
-          if (added > 0) comboChanged({ inspector: true });
+          if (added > 0) {
+            comboChanged({ inspector: true });
+            setStatus("지금 화면 그림을 캐릭터 레퍼런스로 넣었어요.", "ok");
+          }
         });
       }
     }
@@ -9653,9 +9804,11 @@
   async function loadAutoReferences() {
     try {
       const res = await storageGet("local", [AUTO_REFS_KEY]);
-      autoReferences = Store.normalizeReferences(res[AUTO_REFS_KEY]);
+      normalizeRefsInPlace(autoReferences);
+      const loaded = Store.normalizeReferences(res[AUTO_REFS_KEY]);
+      autoReferences.splice(0, autoReferences.length, ...loaded);
     } catch (error) {
-      autoReferences = [];
+      autoReferences.length = 0;
     }
     renderAutoRefBar();
     renderI2IRefBar();
@@ -9663,7 +9816,7 @@
   }
 
   function saveAutoReferences() {
-    autoReferences = Store.normalizeReferences(autoReferences);
+    normalizeRefsInPlace(autoReferences);
     void storageSet("local", { [AUTO_REFS_KEY]: autoReferences });
     renderI2IRefBar();
     renderRegenRefBar();
@@ -9672,13 +9825,13 @@
 
   function renderAutoRefBar() {
     if (!ui.autoRefList) return;
-    autoReferences = Store.normalizeReferences(autoReferences);
+    normalizeRefsInPlace(autoReferences);
     renderRefListUI(ui.autoRefList, autoReferences, () => {
       saveAutoReferences();
     }, {
       clearBtn: ui.autoRefClear,
       disabled: autoRun.active && !queueRun.active && !i2iRun.active,
-      emptyText: "지정된 레퍼런스가 없어요. 캐릭터 시트·화풍 그림을 추가하면 생성할 때마다 자동으로 적용돼요. (장당 ~5 Anlas)",
+      emptyText: "지정된 레퍼런스가 없어요. [+ 파일 고르기]를 누르거나 이미지를 끌어다 놓으면 생성할 때마다 자동으로 적용돼요. (장당 ~5 Anlas)",
     });
   }
 
@@ -11128,9 +11281,11 @@
         const added = await addCurrentScreenImageAsRef(queueState.options.references, 8);
         if (added > 0) { renderCommonRefs(); refreshCommonSub(); scheduleQueueSave(); }
       });
+      if (!Array.isArray(queueState.options.references)) queueState.options.references = [];
+      normalizeRefsInPlace(queueState.options.references);
       qRefClear?.addEventListener("click", () => {
         if (queueRun.active) return;
-        queueState.options.references = [];
+        queueState.options.references.length = 0;
         renderCommonRefs();
         refreshCommonSub();
         scheduleQueueSave();
@@ -11286,12 +11441,12 @@
       </div>
       <div class="ias-ref-host ias-qi-ref-list"></div>
     `;
-    item.references = Store.normalizeReferences(item.references);
+    if (!Array.isArray(item.references)) item.references = [];
+    normalizeRefsInPlace(item.references);
     const qiRefHost = itemRefBox.querySelector(".ias-qi-ref-list");
     const qiRefClear = itemRefBox.querySelector(".ias-qi-ref-clear");
     const renderItemRefs = () => {
       renderRefListUI(qiRefHost, item.references, () => {
-        if (!item.references.length) delete item.references;
         afterQueueItemEdit(item);
       }, {
         clearBtn: qiRefClear,
@@ -11302,21 +11457,22 @@
     renderItemRefs();
     itemRefBox.querySelector(".ias-qi-ref-add")?.addEventListener("click", async () => {
       if (disabled) return;
-      item.references = Store.normalizeReferences(item.references);
+      if (!Array.isArray(item.references)) item.references = [];
+      normalizeRefsInPlace(item.references);
       const added = await pickReferenceFilesInto(item.references, 8);
-      if (added > 0) { renderItemRefs(); afterQueueItemEdit(item); }
+      if (added > 0) { renderItemRefs(); afterQueueItemEdit(item); setStatus(`항목 레퍼런스 ${added}장을 넣었어요.`, "ok"); }
     });
     itemRefBox.querySelector(".ias-qi-ref-cur")?.addEventListener("click", async () => {
       if (disabled) return;
-      item.references = Store.normalizeReferences(item.references);
+      if (!Array.isArray(item.references)) item.references = [];
+      normalizeRefsInPlace(item.references);
       const added = await addCurrentScreenImageAsRef(item.references, 8);
-      if (added > 0) { renderItemRefs(); afterQueueItemEdit(item); }
+      if (added > 0) { renderItemRefs(); afterQueueItemEdit(item); setStatus("지금 화면 그림을 항목 레퍼런스로 넣었어요.", "ok"); }
     });
     qiRefClear?.addEventListener("click", () => {
       if (disabled) return;
-      item.references = [];
+      if (Array.isArray(item.references)) item.references.length = 0;
       renderItemRefs();
-      delete item.references;
       afterQueueItemEdit(item);
     });
     body.append(head, meta, gen, itemRefBox, toCommon, host);
@@ -11703,12 +11859,161 @@
         setStatus("대기열이 돌아가는 중이에요. 멈춘 뒤 넣어 주세요.", "warn");
         return;
       }
-      const files = Array.from(event.dataTransfer?.files || []).filter((f) => /\.json$/i.test(f.name) || f.type === "application/json");
+      const allDropped = Array.from(event.dataTransfer?.files || []);
+      const files = allDropped.filter((f) => /\.json$/i.test(f.name) || f.type === "application/json");
       if (!files.length) {
-        setStatus("대기열 JSON(.json) 파일을 끌어다 놓아 주세요.", "warn");
+        const imgFiles = allDropped.filter(isImageLikeFile);
+        if (imgFiles.length) {
+          void addImageFilesToActiveTabRefs(imgFiles);
+          return;
+        }
+        setStatus("대기열 JSON(.json) 또는 레퍼런스 이미지를 끌어다 놓아 주세요.", "warn");
         return;
       }
       void importQueuesFromFiles(files, { mode: "append" });
+    });
+  }
+
+  async function addImageFilesToActiveTabRefs(fileList) {
+    const imgFiles = Array.from(fileList || []).filter(isImageLikeFile);
+    if (!imgFiles.length) return false;
+
+    if (activeTab === "auto") {
+      if (autoRun.active && !queueRun.active && !i2iRun.active) {
+        setStatus("생성 중에는 레퍼런스를 바꿀 수 없어요.", "warn");
+        return true;
+      }
+      normalizeRefsInPlace(autoReferences);
+      const added = await ingestRefFilesInto(imgFiles, autoReferences, 8);
+      if (added > 0) {
+        saveAutoReferences();
+        renderAutoRefBar();
+        setStatus(`바로 생성 레퍼런스 ${added}장을 넣었어요.`, "ok");
+      }
+      return true;
+    }
+
+    if (activeTab === "gen") {
+      if (!Array.isArray(genState.chars)) genState.chars = [];
+      if (!genState.chars.length) {
+        genState.chars.push({ code: "캐릭터1", appearance: "", expressions: "", negative: "", ref: "", noSolo: false, members: [], bgs: [], references: [] });
+        genActiveChar = 0;
+        genSelection = { type: "char", index: 0 };
+      }
+      const cidx = (genSelection.type === "char" && genState.chars[genSelection.index])
+        ? genSelection.index
+        : (genState.chars[genActiveChar] ? genActiveChar : 0);
+      const ch = genState.chars[cidx];
+      if (!Array.isArray(ch.references)) ch.references = [];
+      normalizeRefsInPlace(ch.references);
+      const added = await ingestRefFilesInto(imgFiles, ch.references, 8);
+      if (added > 0) {
+        genSelection = { type: "char", index: cidx };
+        comboChanged({ inspector: true });
+        setStatus(`[${ch.code || `캐릭터 ${cidx + 1}`}] 레퍼런스 ${added}장을 넣었어요.`, "ok");
+      }
+      return true;
+    }
+
+    if (activeTab === "queue") {
+      if (queueRun.active) {
+        setStatus("대기열이 돌아가는 중이에요. 멈춘 뒤 넣어 주세요.", "warn");
+        return true;
+      }
+      const selItem = (selectedQueueId && selectedQueueId !== "common" && selectedQueueId !== "order" && selectedQueueId !== "bulk" && selectedQueueId !== "select")
+        ? getSelectedQueueItem()
+        : null;
+      if (selItem && selectedQueueId !== "common") {
+        if (!Array.isArray(selItem.references)) selItem.references = [];
+        normalizeRefsInPlace(selItem.references);
+        const added = await ingestRefFilesInto(imgFiles, selItem.references, 8);
+        if (added > 0) {
+          renderQueueEditor();
+          afterQueueItemEdit(selItem);
+          setStatus(`「${selItem.title || "항목"}」 전용 레퍼런스 ${added}장을 넣었어요.`, "ok");
+        }
+      } else {
+        if (!Array.isArray(queueState.options.references)) queueState.options.references = [];
+        normalizeRefsInPlace(queueState.options.references);
+        const added = await ingestRefFilesInto(imgFiles, queueState.options.references, 8);
+        if (added > 0) {
+          selectedQueueId = "common";
+          renderQueue();
+          scheduleQueueSave();
+          setStatus(`대기열 공통 레퍼런스 ${added}장을 넣었어요.`, "ok");
+        }
+      }
+      return true;
+    }
+
+    if (activeTab === "i2i") {
+      if (i2iRun.active) {
+        setStatus("i2i 중에는 레퍼런스를 바꿀 수 없어요.", "warn");
+        return true;
+      }
+      if (!Array.isArray(i2iSettings.references)) i2iSettings.references = [];
+      normalizeRefsInPlace(i2iSettings.references);
+      const added = await ingestRefFilesInto(imgFiles, i2iSettings.references, 8);
+      if (added > 0) {
+        void storageSet("local", { [I2I_SETTINGS_KEY]: i2iSettings });
+        renderI2IRefBar();
+        setStatus(`폴더 i2i 레퍼런스 ${added}장을 넣었어요.`, "ok");
+      }
+      return true;
+    }
+
+    if (activeTab === "regen") {
+      if (i2iRun.active) {
+        setStatus("기록 재생성 중에는 레퍼런스를 바꿀 수 없어요.", "warn");
+        return true;
+      }
+      if (!Array.isArray(regenSettings.references)) regenSettings.references = [];
+      normalizeRefsInPlace(regenSettings.references);
+      const added = await ingestRefFilesInto(imgFiles, regenSettings.references, 8);
+      if (added > 0) {
+        await saveRegenSettings();
+        renderRegenRefBar();
+        setStatus(`기록 재생성 레퍼런스 ${added}장을 넣었어요.`, "ok");
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  function enablePanelImageRefDropAndPaste() {
+    if (!ui.card || ui.card._iasImgDropBound) return;
+    ui.card._iasImgDropBound = true;
+    const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes("Files");
+    ui.card.addEventListener("dragover", (event) => {
+      if (!hasFiles(event)) return;
+      if (!["auto", "gen", "queue", "i2i", "regen"].includes(activeTab)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    });
+    ui.card.addEventListener("drop", (event) => {
+      if (!hasFiles(event)) return;
+      const imgFiles = Array.from(event.dataTransfer?.files || []).filter(isImageLikeFile);
+      if (!imgFiles.length) return;
+      if (!["auto", "gen", "queue", "i2i", "regen"].includes(activeTab)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void addImageFilesToActiveTabRefs(imgFiles);
+    });
+    ui.card.addEventListener("paste", (event) => {
+      const cd = event.clipboardData;
+      if (!cd) return;
+      const imgFiles = Array.from(cd.files || []).filter(isImageLikeFile);
+      if (!imgFiles.length) return;
+      const activeEl = panelShadow?.activeElement;
+      const inText = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.isContentEditable);
+      const hasPlain = Array.from(cd.types || []).includes("text/plain") && Boolean(cd.getData("text/plain"));
+      if (inText && hasPlain) return;
+      if (!["auto", "gen", "queue", "i2i", "regen"].includes(activeTab)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void addImageFilesToActiveTabRefs(imgFiles);
     });
   }
 
@@ -12416,7 +12721,7 @@
       
 
       /* ---- queue ---- */
-      .ias-pane[data-pane="queue"][data-filedrop="true"], .ias-i2i-queue-group[data-filedrop="true"] { box-shadow: inset 0 0 0 2px var(--accent); border-radius: 8px; }
+      .ias-pane[data-pane="queue"][data-filedrop="true"], .ias-i2i-queue-group[data-filedrop="true"], .ias-qref-box[data-filedrop="true"], .ias-combo-ref-box[data-filedrop="true"], .ias-form-group[data-filedrop="true"], .ias-ref-host[data-filedrop="true"] { box-shadow: inset 0 0 0 2px var(--accent); border-radius: 8px; }
       .ias-queue-count { font-size: 12px; color: var(--text2); }
       
       
@@ -13573,6 +13878,7 @@
                   </div>
                 </div>
                 <input class="ias-backup-import-file" type="file" accept="application/json,.json" hidden>
+                <input class="ias-ref-file" type="file" accept="image/png,image/webp,image/jpeg,image/*,.png,.webp,.jpg,.jpeg,.jfif,.bmp" multiple hidden>
                 <p class="ias-version-line"></p>
               </div>
             </div>
@@ -13809,10 +14115,25 @@
     });
     ui.autoRefClear?.addEventListener("click", () => {
       if (autoRun.active && !queueRun.active && !i2iRun.active) return;
-      autoReferences = [];
+      autoReferences.length = 0;
       saveAutoReferences();
       renderAutoRefBar();
     });
+    if (ui.refFile) {
+      ui.refFile.addEventListener("change", () => {
+        const picked = Array.from(ui.refFile.files || []);
+        ui.refFile.value = "";
+        const res = pendingRefFileResolver;
+        pendingRefFileResolver = null;
+        if (res) res(picked);
+      });
+      ui.refFile.addEventListener("cancel", () => {
+        const res = pendingRefFileResolver;
+        pendingRefFileResolver = null;
+        if (res) res([]);
+      });
+    }
+    enablePanelImageRefDropAndPaste();
     for (const button of ui.saveFormatButtons || []) {
       button.addEventListener("click", () => setSaveFormat(button.dataset.saveFormat));
     }
@@ -14156,6 +14477,7 @@
       backupExportButton: panelShadow.querySelector(".ias-backup-export"),
       backupImportButton: panelShadow.querySelector(".ias-backup-import"),
       backupImportFile: panelShadow.querySelector(".ias-backup-import-file"),
+      refFile: panelShadow.querySelector(".ias-ref-file"),
       storageAlertText: panelShadow.querySelector(".ias-alert-text"),
       storageAlertAction: panelShadow.querySelector(".ias-alert-action"),
       memoTrashButton: panelShadow.querySelector(".ias-memo-trash-toggle"),
