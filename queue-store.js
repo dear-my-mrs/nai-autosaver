@@ -177,6 +177,8 @@
       strength: Number.isFinite(stNum) ? Math.min(1, Math.max(0.05, Math.round(stNum * 100) / 100)) : 1,
       fidelity: Number.isFinite(fdNum) ? Math.min(1, Math.max(0, Math.round(fdNum * 100) / 100)) : 1,
     };
+    // Set by the whole-set switch: this picture was on before the set was turned off.
+    if (!out.enabled && raw.wasOn === true) out.wasOn = true;
     if (raw.thumb) out.thumb = String(raw.thumb);
     if (dataUrl) out.dataUrl = dataUrl;
     if (b64) out.b64 = b64;

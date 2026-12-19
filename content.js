@@ -563,6 +563,32 @@
     });
   }
 
+  // Whole-set switch. Off remembers which pictures were on (wasOn), so on brings
+  // the same ones back; with nothing remembered, on turns every picture on.
+  function setRefsEnabled(list, on) {
+    if (!Array.isArray(list)) return;
+    if (on) {
+      const remembered = list.some((r) => r && r.wasOn === true);
+      for (const r of list) {
+        if (!r) continue;
+        r.enabled = remembered ? r.wasOn === true : true;
+        delete r.wasOn;
+      }
+      return;
+    }
+    for (const r of list) {
+      if (!r) continue;
+      if (r.enabled !== false) r.wasOn = true;
+      r.enabled = false;
+    }
+  }
+
+  function refSetCountText(list) {
+    const on = activeRefCount(list);
+    if (!on) return `전부 꺼짐 (${list.length}장)`;
+    return on === list.length ? `${on}장 모두 켜짐` : `${list.length}장 중 ${on}장 켜짐`;
+  }
+
   function renderRefListUI(container, refsArr, onChange, opts = {}) {
     if (!container) return;
     const list = Array.isArray(refsArr) ? refsArr : [];
@@ -576,7 +602,15 @@
       container.innerHTML = `<div class="ias-ref-empty">${escapeHtml(msg)}</div>`;
       return;
     }
-    container.innerHTML = list.map((r, idx) => {
+    const offNote = opts.offText || opts.inheritedText || "";
+    const setBar = list.length >= 2 ? `
+        <div class="ias-ref-setbar">
+          <label class="ias-switch" title="이 레퍼런스 세트를 한 번에 켜고 꺼요. 다시 켜면 끄기 전에 켜져 있던 그림이 그대로 돌아와요."><input type="checkbox" class="ias-ref-set-toggle" ${activeRefCount(list) > 0 ? "checked" : ""} ${disabled ? "disabled" : ""}><span class="ias-slider"></span></label>
+          <span class="ias-ref-set-label">세트 전체</span>
+          <span class="ias-ref-set-count">${escapeHtml(refSetCountText(list))}</span>
+        </div>
+        <div class="ias-ref-empty ias-ref-set-note" ${offNote && activeRefCount(list) === 0 ? "" : "hidden"}>${escapeHtml(offNote)}</div>` : "";
+    container.innerHTML = setBar + list.map((r, idx) => {
       const on = r.enabled !== false;
       const stVal = Number.isFinite(Number(r.strength)) ? Number(r.strength) : 1;
       const fdVal = Number.isFinite(Number(r.fidelity)) ? Number(r.fidelity) : 1;
@@ -595,60 +629,90 @@
               <button type="button" class="ias-ref-del" ${disabled ? "disabled" : ""} title="빼기">×</button>
             </div>
             <div class="ias-ref-sliders">
-              <label class="ias-ref-sl" title="반영 강도 (더블클릭: 1.00)">
+              <div class="ias-ref-sl" title="반영 강도 · 숫자를 직접 써도 돼요 (막대 더블클릭: 1.00)">
                 <span>강도</span>
-                <input type="range" class="ias-ref-str" min="0.05" max="1" step="0.05" value="${stVal}" ${disabled ? "disabled" : ""}>
-                <b class="ias-ref-val v-str">${stVal.toFixed(2)}</b>
-              </label>
-              <label class="ias-ref-sl" title="원본 디테일·의상 충실도 (더블클릭: 1.00)">
+                <input type="range" class="ias-ref-str" min="0.05" max="1" step="0.05" value="${stVal}" aria-label="강도" ${disabled ? "disabled" : ""}>
+                <input type="number" class="ias-input ias-ref-num v-str" min="0.05" max="1" step="0.05" value="${stVal.toFixed(2)}" aria-label="강도 숫자" ${disabled ? "disabled" : ""}>
+              </div>
+              <div class="ias-ref-sl" title="원본 디테일·의상 충실도 · 숫자를 직접 써도 돼요 (막대 더블클릭: 1.00)">
                 <span>충실도</span>
-                <input type="range" class="ias-ref-fid" min="0" max="1" step="0.05" value="${fdVal}" ${disabled ? "disabled" : ""}>
-                <b class="ias-ref-val v-fid">${fdVal.toFixed(2)}</b>
-              </label>
+                <input type="range" class="ias-ref-fid" min="0" max="1" step="0.05" value="${fdVal}" aria-label="충실도" ${disabled ? "disabled" : ""}>
+                <input type="number" class="ias-input ias-ref-num v-fid" min="0" max="1" step="0.05" value="${fdVal.toFixed(2)}" aria-label="충실도 숫자" ${disabled ? "disabled" : ""}>
+              </div>
             </div>
           </div>
         </div>`;
     }).join("");
 
+    const setToggle = container.querySelector(".ias-ref-set-toggle");
+    const syncSetBar = () => {
+      if (!setToggle) return;
+      const anyOn = activeRefCount(list) > 0;
+      setToggle.checked = anyOn;
+      const count = container.querySelector(".ias-ref-set-count");
+      if (count) count.textContent = refSetCountText(list);
+      const note = container.querySelector(".ias-ref-set-note");
+      if (note) note.hidden = !(offNote && !anyOn);
+    };
+    setToggle?.addEventListener("change", () => {
+      setRefsEnabled(list, setToggle.checked);
+      onChange?.();
+      renderRefListUI(container, list, onChange, opts);
+    });
+
     container.querySelectorAll(".ias-ref-card").forEach((card) => {
       const idx = Number(card.dataset.ridx);
-      const item = list[idx];
-      if (!item) return;
+      if (!list[idx]) return;
+      // Saving swaps the entries in the list for fresh copies, so every handler
+      // reads the entry from the list again instead of keeping the one it was drawn with.
+      const cur = () => list[idx];
       const chk = card.querySelector(".ias-ref-en");
       const sel = card.querySelector(".ias-ref-mode");
-      const slStr = card.querySelector(".ias-ref-str");
-      const vStr = card.querySelector(".v-str");
-      const slFid = card.querySelector(".ias-ref-fid");
-      const vFid = card.querySelector(".v-fid");
       const del = card.querySelector(".ias-ref-del");
 
       chk?.addEventListener("change", () => {
+        const item = cur();
+        if (!item) return;
         item.enabled = chk.checked;
+        for (const r of list) if (r) delete r.wasOn;
         card.dataset.off = String(!item.enabled);
         onChange?.();
+        syncSetBar();
       });
       sel?.addEventListener("change", () => {
+        const item = cur();
+        if (!item) return;
         item.mode = sel.value;
         onChange?.();
       });
-      slStr?.addEventListener("input", () => {
-        item.strength = Math.round(Math.min(1, Math.max(0.05, Number(slStr.value) || 1)) * 100) / 100;
-        if (vStr) vStr.textContent = item.strength.toFixed(2);
-        onChange?.();
-      });
-      slStr?.addEventListener("dblclick", () => {
-        slStr.value = "1";
-        slStr.dispatchEvent(new Event("input"));
-      });
-      slFid?.addEventListener("input", () => {
-        item.fidelity = Math.round(Math.min(1, Math.max(0, Number(slFid.value) ?? 1)) * 100) / 100;
-        if (vFid) vFid.textContent = item.fidelity.toFixed(2);
-        onChange?.();
-      });
-      slFid?.addEventListener("dblclick", () => {
-        slFid.value = "1";
-        slFid.dispatchEvent(new Event("input"));
-      });
+      const bindAmount = (field, slider, num, min) => {
+        const clamp = (v) => Math.round(Math.min(1, Math.max(min, v)) * 100) / 100;
+        const apply = (raw, from) => {
+          const item = cur();
+          const v = Number(raw);
+          if (!item || raw === "" || !Number.isFinite(v)) return false;
+          item[field] = clamp(v);
+          if (from !== "slider" && slider) slider.value = String(item[field]);
+          if (from !== "typing" && num) num.value = item[field].toFixed(2);
+          onChange?.();
+          return true;
+        };
+        slider?.addEventListener("input", () => apply(slider.value, "slider"));
+        slider?.addEventListener("dblclick", () => apply("1", "reset"));
+        // While typing the field is left alone ("0." must not jump to the minimum); leaving it tidies the number.
+        num?.addEventListener("input", () => {
+          const v = Number(num.value);
+          if (num.value !== "" && Number.isFinite(v) && v >= min && v <= 1) apply(num.value, "typing");
+        });
+        num?.addEventListener("change", () => {
+          if (!apply(num.value, "commit")) {
+            const item = cur();
+            if (item) num.value = Number(item[field]).toFixed(2);
+          }
+        });
+      };
+      bindAmount("strength", card.querySelector(".ias-ref-str"), card.querySelector(".v-str"), 0.05);
+      bindAmount("fidelity", card.querySelector(".ias-ref-fid"), card.querySelector(".v-fid"), 0);
       del?.addEventListener("click", () => {
         list.splice(idx, 1);
         renderRefListUI(container, list, onChange, opts);
@@ -11452,6 +11516,7 @@
         clearBtn: qiRefClear,
         disabled,
         emptyText: "전용 레퍼런스 없음 (공통 베이스의 공통 레퍼런스가 켜져 있으면 그걸 따라가요)",
+        offText: "전용 레퍼런스를 꺼 뒀어요. 공통 베이스의 공통 레퍼런스가 켜져 있으면 그걸 따라가요.",
       });
     };
     renderItemRefs();
@@ -13304,10 +13369,16 @@
       .ias-ref-mode { width: auto !important; min-width: 88px; max-width: 116px; height: 22px !important; padding: 0 6px !important; font-size: 11.5px !important; flex-shrink: 0; }
       .ias-ref-del { width: 20px; height: 20px; border: none; border-radius: 5px; background: transparent; color: var(--text3); font-size: 14px; line-height: 1; padding: 0; cursor: pointer; flex-shrink: 0; }
       .ias-ref-del:hover:not(:disabled) { background: var(--danger-soft, rgba(255,59,48,0.15)); color: var(--danger); }
-      .ias-ref-sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: center; }
-      .ias-ref-sl { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11px; color: var(--text2); }
-      .ias-ref-sl input[type="range"] { flex: 1; min-width: 34px; margin: 0; accent-color: var(--accent); }
-      .ias-ref-val { font-size: 11px; font-weight: 650; color: var(--text2); font-variant-numeric: tabular-nums; width: 25px; text-align: right; flex-shrink: 0; }
+      .ias-ref-sliders { display: flex; flex-direction: column; gap: 3px; }
+      .ias-ref-sl { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; color: var(--text2); }
+      .ias-ref-sl > span { flex: 0 0 34px; white-space: nowrap; }
+      .ias-ref-sl input[type="range"] { flex: 1; min-width: 60px; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+      .ias-ref-sl input[type="range"]:disabled { cursor: default; }
+      input.ias-input.ias-ref-num { width: 52px; height: 22px; padding: 0 4px 0 6px; font-size: 11.5px; text-align: right; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+      .ias-ref-setbar { display: flex; align-items: center; gap: 8px; min-height: 22px; padding: 0 2px; }
+      .ias-ref-set-label { font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; }
+      .ias-ref-set-count { flex: 1; min-width: 0; text-align: right; font-size: 11.5px; color: var(--text3); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .ias-ref-set-note[hidden] { display: none; }
     `;
   }
 
