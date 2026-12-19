@@ -36,6 +36,9 @@
   });
 
   const QUEUE_STORAGE_KEY = "naiAutoSaver.queue";
+  // How many pictures each queue item already has. Kept beside the queue so a
+  // finished picture writes these few bytes instead of the whole queue again.
+  const QUEUE_PROGRESS_KEY = "naiAutoSaver.queueProgress";
   const UI_STORAGE_KEY = "naiAutoSaver.ui";
   const GENERATOR_STORAGE_KEY = "naiAutoSaver.generator";
   const MEMO_STORAGE_KEY = "naiAutoSaver.promptMemos";
@@ -6560,9 +6563,40 @@
   // ---------------------------------------------------------------------------
   // queue
   // ---------------------------------------------------------------------------
+  // The last queue save: failed = chrome.storage refused it, kept = a copy sits
+  // in the page-side mirror and comes back after a refresh.
+  let queueSave = { failed: false, kept: true, reason: "" };
+
+  function queueProgressRecord(state = queueState) {
+    return { progress: { ...(state?.options?.progress || {}) }, at: Date.now() };
+  }
+
+  // Every full save of the queue goes through here, with its progress beside it.
+  async function saveQueueToStore(state = queueState) {
+    const result = await storageSet("local", {
+      [QUEUE_STORAGE_KEY]: state,
+      [QUEUE_PROGRESS_KEY]: queueProgressRecord(state),
+    });
+    const next = { failed: !result.ok, kept: result.ok || Boolean(result.mirrored), reason: result.ok ? "" : String(result.error || "") };
+    const changed = next.failed !== queueSave.failed || next.kept !== queueSave.kept;
+    queueSave = next;
+    if (changed) renderStorageAlert();
+    return result;
+  }
+
   async function loadQueueState() {
-    const result = await storageGet("local", [QUEUE_STORAGE_KEY]);
-    queueState = Store.normalizeState(result[QUEUE_STORAGE_KEY]);
+    // What is on screen was not saved: storage only has an older queue, and
+    // reading it back now would throw the unsaved one away.
+    if (queueSave.failed) {
+      return queueState;
+    }
+    const result = await storageGet("local", [QUEUE_STORAGE_KEY, QUEUE_PROGRESS_KEY]);
+    let raw = result[QUEUE_STORAGE_KEY];
+    const record = result[QUEUE_PROGRESS_KEY];
+    if (raw && typeof raw === "object" && record && typeof record === "object" && record.progress && typeof record.progress === "object") {
+      raw = { ...raw, options: { ...(raw.options || {}), progress: record.progress, resume: null } };
+    }
+    queueState = Store.normalizeState(raw);
     migrateResume();
     return queueState;
   }
@@ -6586,7 +6620,7 @@
 
   async function persistQueueState() {
     queueState = Store.normalizeState(queueState);
-    await storageSet("local", { [QUEUE_STORAGE_KEY]: queueState });
+    await saveQueueToStore(queueState);
     renderQueue();
     renderControls();
   }
@@ -6613,7 +6647,7 @@
   let resumeWrite = Promise.resolve();
   function writeProgress() {
     resumeWrite = resumeWrite
-      .then(() => storageSet("local", { [QUEUE_STORAGE_KEY]: Store.normalizeState(queueState) }))
+      .then(() => storageSet("local", { [QUEUE_PROGRESS_KEY]: queueProgressRecord() }))
       .catch(() => {});
     return resumeWrite;
   }
@@ -9997,6 +10031,10 @@
     }
     const local = { ...parsed.local };
     delete local[AUTO_BACKUP_META_KEY];
+    // A backup made before 1.23.3 keeps the progress inside the queue only.
+    if (local[QUEUE_STORAGE_KEY] && !local[QUEUE_PROGRESS_KEY]) {
+      local[QUEUE_PROGRESS_KEY] = queueProgressRecord(local[QUEUE_STORAGE_KEY]);
+    }
     const current = await storageGet("local", [MEMO_STORAGE_KEY, MEMO_TRASH_KEY]);
     if (incomingMemos) {
       local[MEMO_STORAGE_KEY] = normalizeMemoState(SafeStoreLib.mergeMemoStates(current[MEMO_STORAGE_KEY], incomingMemos));
@@ -10284,6 +10322,13 @@
     if (!ui.storageAlert) {
       return;
     }
+    if (queueSave.failed && !queueSave.kept) {
+      const why = queueSave.reason === "quota" ? "확장 저장 공간이 모자라서" : queueSave.reason === "context" ? "확장 프로그램이 업데이트되거나 다시 켜져서" : "저장 중 오류가 나서";
+      ui.storageAlertText.textContent = `${why} 지금 대기열을 저장하지 못했어요. 새로고침하거나 탭을 닫으면 사라지니, 먼저 대기열 ··· → 내보내기로 파일을 받아 두세요.`;
+      ui.storageAlertAction.hidden = true;
+      ui.storageAlert.hidden = false;
+      return;
+    }
     if (storageHealth.ok) {
       ui.storageAlert.hidden = true;
       return;
@@ -10294,7 +10339,7 @@
       text = "확장 프로그램이 업데이트되거나 다시 켜졌어요. 지금부터 쓰는 내용은 이 페이지에 임시 보관되고, 새로고침하면 확장 저장소로 옮겨져요.";
       showReload = true;
     } else if (storageHealth.reason === "quota") {
-      text = "확장 저장 공간이 가득 찼어요. 오래된 대기열·메모를 내보낸 뒤 정리해 주세요. (지금 내용은 임시 보관 중)";
+      text = "확장 저장 공간이 가득 찼어요. 오래된 대기열·메모를 내보낸 뒤 정리해 주세요.";
     } else {
       text = `저장 중 오류가 났어요 (${storageHealth.reason}). 지금 내용은 임시 보관 중이에요.`;
       showReload = true;
@@ -11783,7 +11828,7 @@
     }
     queueSaveTimer = setTimeout(() => {
       queueSaveTimer = null;
-      void storageSet("local", { [QUEUE_STORAGE_KEY]: Store.normalizeState(queueState) });
+      void saveQueueToStore(Store.normalizeState(queueState));
     }, 300);
   }
 
@@ -14041,6 +14086,13 @@
       // Flush the draft synchronously before reloading.
       writePageLocal(MEMO_DRAFT_LS_KEY, snapshotMemoDraft());
       location.reload();
+    });
+    // Leaving while the queue on screen is saved nowhere: let the browser ask first.
+    window.addEventListener("beforeunload", (event) => {
+      if (queueSave.failed && !queueSave.kept && queueState.items.length) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
     });
     window.addEventListener("pagehide", () => {
       if (memoDraftTimer) {

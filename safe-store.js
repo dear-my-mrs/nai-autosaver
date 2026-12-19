@@ -22,6 +22,10 @@
   //     is marked "pending" in the mirror and the UI is told via onHealth().
   //   - On the next boot recover() re-applies pending writes and restores any
   //     mirrored key that chrome.storage does not have at all (fresh install).
+  //   - localStorage holds about 5 million characters for the whole site. A
+  //     value larger than mirrorValueLimit (a queue of a thousand items) is
+  //     left out of the mirror, so the mirror keeps working for everything
+  //     else; set() then reports mirrored: false for that write.
   // ---------------------------------------------------------------------------
 
   const MIRROR_KEY = "naiAutoSaver.mirror.v1";
@@ -42,6 +46,7 @@
     const mergers = options.mergers || {};
     const onHealth = options.onHealth || (() => {});
     const now = options.now || (() => Date.now());
+    const mirrorValueLimit = Number(options.mirrorValueLimit) > 0 ? Number(options.mirrorValueLimit) : 1500000;
 
     let health = { ok: true, reason: "", contextAlive: true };
     // Pending flags newer than this belong to writes still in flight in THIS
@@ -98,17 +103,51 @@
       }
     }
 
+    // Copies a value into the mirror object. A value over the limit is not
+    // copied, and an older copy of it is taken out. Returns whether it is in.
+    function stageInMirror(mirror, area, key, value) {
+      let json;
+      try {
+        json = JSON.stringify(value);
+      } catch (error) {
+        json = undefined;
+      }
+      if (json === undefined || json.length > mirrorValueLimit) {
+        delete mirror[area][key];
+        delete mirror.pending[area][key];
+        return false;
+      }
+      mirror[area][key] = JSON.parse(json);
+      return true;
+    }
+
     function writeMirror(mirror) {
       if (!pageStorage) {
         return false;
       }
-      try {
-        mirror.updatedAt = now();
-        pageStorage.setItem(MIRROR_KEY, JSON.stringify(mirror));
-        return true;
-      } catch (error) {
-        return false;
+      // When the page's storage is full, give up the largest value and try
+      // again, so one big key cannot stop every other key from being mirrored.
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        try {
+          mirror.updatedAt = now();
+          pageStorage.setItem(MIRROR_KEY, JSON.stringify(mirror));
+          return true;
+        } catch (error) {
+          let worst = null;
+          for (const area of ["local", "sync"]) {
+            for (const [key, value] of Object.entries(mirror[area] || {})) {
+              const size = JSON.stringify(value).length;
+              if (!worst || size > worst.size) worst = { area, key, size };
+            }
+          }
+          if (!worst || worst.size < 20000) {
+            return false;
+          }
+          delete mirror[worst.area][worst.key];
+          delete mirror.pending[worst.area][worst.key];
+        }
       }
+      return false;
     }
 
     function mirroredEntries(area, values) {
@@ -204,10 +243,13 @@
       if (mirrorKeys.length) {
         const mirror = readMirror();
         for (const key of mirrorKeys) {
-          mirror[area][key] = cloneJson(toMirror[key]);
-          mirror.pending[area][key] = now();
+          if (stageInMirror(mirror, area, key, toMirror[key])) {
+            mirror.pending[area][key] = now();
+          }
         }
-        mirrored = writeMirror(mirror);
+        // Only "mirrored" when every value of this write really is in the mirror.
+        mirrored = writeMirror(mirror)
+          && mirrorKeys.every((key) => Object.prototype.hasOwnProperty.call(mirror[area], key));
       }
 
       if (!contextAlive()) {
@@ -222,12 +264,18 @@
         return { ok: false, mirrored, error: info.reason };
       }
 
-      if (mirrorKeys.length && mirrored) {
+      if (mirrorKeys.length) {
         const mirror = readMirror();
+        let hadPending = false;
         for (const key of mirrorKeys) {
-          delete mirror.pending[area][key];
+          if (Object.prototype.hasOwnProperty.call(mirror.pending[area], key)) {
+            hadPending = true;
+            delete mirror.pending[area][key];
+          }
         }
-        writeMirror(mirror);
+        if (hadPending) {
+          writeMirror(mirror);
+        }
       }
       if (!health.ok) {
         setHealth({ ok: true, reason: "", contextAlive: true });
@@ -300,7 +348,7 @@
           const all = await rawGet(area, null);
           for (const [key, value] of Object.entries(all)) {
             if (shouldMirror(area, key) && !Object.prototype.hasOwnProperty.call(fresh.pending[area], key)) {
-              fresh[area][key] = cloneJson(value);
+              stageInMirror(fresh, area, key, value);
             }
           }
         }
