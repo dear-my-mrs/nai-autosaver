@@ -144,17 +144,27 @@
   const RESOLUTION_ALIASES = { "세로": "portrait", "가로": "landscape", "정사각": "square", "정사각형": "square", "normal-portrait": "portrait", "normal-landscape": "landscape", "normal-square": "square" };
 
   function normalizeResolution(value) {
-    const raw = String(value ?? "").trim().toLowerCase().replace(/[\s_]+/g, "-");
+    const raw = String(value ?? "").trim().toLowerCase().replace(/\s*([x×*])\s*/g, "$1").replace(/[\s_]+/g, "-");
     if (!raw) return "";
-    if (RESOLUTIONS[raw]) return raw;
-    if (RESOLUTION_ALIASES[raw]) return RESOLUTION_ALIASES[raw];
-    const m = raw.match(/^(\d{3,4})[x×*](\d{3,4})$/);
-    if (m) {
-      const width = Number(m[1]); const height = Number(m[2]);
-      const hit = Object.keys(RESOLUTIONS).find((k) => RESOLUTIONS[k].width === width && RESOLUTIONS[k].height === height);
-      return hit || "";
-    }
-    return "";
+    if (raw === "screen" || raw === "화면-그대로" || raw === "화면그대로") return "screen";
+    if (Object.hasOwn(RESOLUTIONS, raw)) return raw;
+    if (Object.hasOwn(RESOLUTION_ALIASES, raw)) return RESOLUTION_ALIASES[raw];
+    const m = raw.match(/^(custom:)?(\d{2,4})[x×*](\d{2,4})$/);
+    if (!m) return "";
+    const width = Number(m[2]), height = Number(m[3]);
+    if (!width || !height || width % 64 || height % 64) return "";
+    // Keep the editor open when a custom size happens to match a preset.
+    const preset = !m[1] && Object.keys(RESOLUTIONS).find((k) => RESOLUTIONS[k].width === width && RESOLUTIONS[k].height === height);
+    return preset || `custom:${width}x${height}`;
+  }
+
+  // No key in a legacy queue means Normal landscape. Only "screen" opts out.
+  function resolveResolution(value) {
+    const key = normalizeResolution(value) || "landscape";
+    if (key === "screen") return null;
+    if (RESOLUTIONS[key]) return RESOLUTIONS[key];
+    const [width, height] = key.slice("custom:".length).split("x").map(Number);
+    return { width, height, label: "커스텀", custom: true, anlas: width * height > 1024 * 1024 };
   }
 
   const REF_MODES = new Set(["character&style", "character", "style", "outfit"]);
@@ -418,7 +428,7 @@
     for (const item of otherQueue.items || []) {
       const itemBase = effectiveBase(item, otherOpts).trim();
       const itemNeg = effectiveBaseNegative(item, otherOpts).trim();
-      if ((gb && itemBase && itemBase !== gb) || (gbn && itemNeg && itemNeg !== gbn)) {
+      if ((gb && itemBase !== gb) || (gbn && itemNeg !== gbn)) {
         return true;
       }
     }
@@ -691,6 +701,8 @@
     parseComboLine,
     buildSaveFolder,
     normalizeSettings,
+    normalizeResolution,
+    resolveResolution,
     normalizeSeed,
     normalizeReferenceEntry,
     normalizeReferences,

@@ -1254,6 +1254,13 @@
 
   // NovelAI's Steps / Guidance boxes: <label><span>Steps</span>…<input type=number></label>
   function findScreenNumber(name) {
+    if (name === "Width" || name === "Height") {
+      const key = name.toLowerCase();
+      const field = Array.from(document.querySelectorAll('input[type="number"], input[inputmode="numeric"]')).find((input) =>
+        input.offsetParent && !input.closest(`#${HOST_ID}`) &&
+        ["name", "aria-label", "placeholder"].some((attr) => String(input.getAttribute(attr) || "").trim().toLowerCase() === key));
+      if (field) return field;
+    }
     const span = Array.from(document.querySelectorAll("label > span")).find((el) => el.textContent.trim() === name && el.offsetParent && !el.closest(`#${HOST_ID}`));
     return span ? span.parentElement.querySelector('input[type="number"]') : null;
   }
@@ -1289,7 +1296,8 @@
   async function setScreenResolution(size) {
     if (!size || !size.width || !size.height) return false;
     const dimRe = new RegExp(`\\b${size.width}\\s*[x×]\\s*${size.height}\\b`, "i");
-    const picker = findResolutionPicker();
+    const isPreset = !size.custom || Object.values(Store.RESOLUTIONS).some((s) => s.width === size.width && s.height === size.height);
+    const picker = isPreset ? findResolutionPicker() : null;
     if (picker) {
       if (dimRe.test(shownModelName(picker))) return true;
       picker.focus();
@@ -1311,9 +1319,13 @@
         picker.blur();
       }
     }
-    const wOk = await setScreenNumber("Width", size.width);
-    const hOk = await setScreenNumber("Height", size.height);
-    if (wOk && hOk) {
+    const width = findScreenNumber("Width"), height = findScreenNumber("Height");
+    if (!width || !height || width.disabled || height.disabled) return false;
+    // Shrink before enlarging so swapping portrait/landscape avoids an oversized intermediate value.
+    const fields = [["Width", size.width, Number(width.value)], ["Height", size.height, Number(height.value)]];
+    fields.sort((a, b) => (a[1] - a[2]) - (b[1] - b[2]));
+    for (const [name, value] of fields) await setScreenNumber(name, value);
+    if (fields.every(([name, value]) => Number(findScreenNumber(name)?.value) === value)) {
       logEvent("info", `NovelAI 화면 해상도를 ${size.label} (${size.width}×${size.height})로 바꿈`);
       return true;
     }
@@ -1337,26 +1349,36 @@
     }
     if (settings.steps != null && !(modelKey === "5" && settings.effort === "medium")) await setScreenNumber("Steps", settings.steps);
     if (settings.guidance != null) await setScreenNumber("Guidance", settings.guidance);
-    // 해상도를 비워 두면 Normal 가로(1216×832). 화면 값은 따라가지 않아요.
-    const size = Store.RESOLUTIONS[settings.resolution || "landscape"];
-    if (size) await setScreenResolution(size);
+    // "screen" leaves both the NovelAI UI and the outgoing dimensions alone.
+    const size = Store.resolveResolution(settings.resolution);
+    if (size) {
+      const synced = await setScreenResolution(size);
+      if (!synced && size.custom) {
+        logEvent("warn", `화면 해상도를 맞추지 못해 생성 요청에만 ${size.width}×${size.height}를 적용해요.`);
+        // A smaller on-screen size can hide the cost of an override.
+        if (size.anlas && !allowPaidGeneration && !allowPaidThisRun) {
+          return { ok: false, error: `커스텀 ${size.width}×${size.height}의 비용을 확인할 수 없어요. NovelAI에서 같은 크기를 설정하거나 Anlas 차감 허용을 확인해 주세요.` };
+        }
+      }
+    }
     const effRefs = resolveEffectiveRefs(item.references, queueState.options?.useAutoReferences, queueState.options?.references);
     const { prepared: preparedRefs, missingNames } = await prepareRefsForHook(effRefs);
     if (missingNames.length) {
       logEvent("warn", `대기열 「${item.title}」 레퍼런스 원본 없음 (${missingNames.join(", ")}) → 해당 레퍼런스는 건너뜀`);
     }
     if (preparedRefs.length) activeRunHasRefs = true;
-    if (settings.steps != null || settings.guidance != null || size || preparedRefs.length) {
+    if (settings.steps != null || settings.guidance != null || settings.seed != null || size || preparedRefs.length) {
       const armed = await i2iHookCall("arm", {
-        spec: { mode: "settings", settings: { steps: settings.steps, scale: settings.guidance, width: size?.width, height: size?.height, seed: settings.seed } },
+        spec: { mode: "settings", settings: { steps: settings.steps, scale: settings.guidance, seed: settings.seed,
+          ...(size ? { width: size.width, height: size.height } : {}) } },
         refs: preparedRefs,
       }, 4000);
-      if (!armed) return { ok: false, error: "NovelAI 페이지를 한 번 새로고침해 주세요. (스텝·가이던스·레퍼런스를 넣을 준비가 안 됐어요)" };
+      if (!armed) return { ok: false, error: "NovelAI 페이지를 한 번 새로고침해 주세요. (해상도 등 생성 설정을 적용할 준비가 안 됐어요)" };
       queueSettingsArmed = true;
       queueSettingsConfirmed = false;
       logEvent("info", `대기열 「${item.title}」 설정: ${settings.seed != null ? `시드 ${settings.seed} ` : ""}${settings.steps != null ? `${settings.steps}스텝 ` : ""}${settings.guidance != null ? `가이던스 ${settings.guidance} ` : ""}${settings.effort ? `Effort ${settings.effort} ` : ""}${size ? `${size.label} ${size.width}×${size.height} ` : ""}${preparedRefs.length ? `레퍼런스 ${preparedRefs.length}장` : ""}`);
     } else if (queueSettingsArmed) {
-      await i2iHookCall("disarm");
+      if (!await i2iHookCall("disarm")) return { ok: false, error: "이전 항목의 설정을 해제하지 못했어요. NovelAI 페이지를 새로고침해 주세요." };
       queueSettingsArmed = false;
     }
     return { ok: true };
@@ -6585,6 +6607,8 @@
   }
 
   async function loadQueueState() {
+    // Starting immediately after a size edit must not reload the previous settings.
+    if (queueSaveTimer) await flushQueueSave();
     // What is on screen was not saved: storage only has an older queue, and
     // reading it back now would throw the unsaved one away.
     if (queueSave.failed) {
@@ -6619,6 +6643,8 @@
   }
 
   async function persistQueueState() {
+    clearTimeout(queueSaveTimer);
+    queueSaveTimer = null;
     queueState = Store.normalizeState(queueState);
     await saveQueueToStore(queueState);
     renderQueue();
@@ -7511,8 +7537,8 @@
 
   // ---------------------------------------------------------------------------
   // Combination screen (design A): chips → result cards → inspector.
-  // State lives in memory (genState) and is saved as the same JSON shape the
-  // old editor used, plus `excluded` (combinations switched off).
+  // genState exposes the current work to the planner and inspector. Storage
+  // keeps a flat character list for the library and older backup readers.
   // ---------------------------------------------------------------------------
   const COMBO_KEY_SEP = "␟";
   const NAME_PRESETS = [
@@ -7542,6 +7568,7 @@
       .filter((b) => b.code.trim() || b.tags.trim());
     const chars = (Array.isArray(s.chars) ? s.chars : [])
       .map((c) => ({
+        workId: str(c && c.workId),
         code: str(c && c.code),
         bgs: bgList(c && c.bgs),
         appearance: str(c && c.appearance),
@@ -7559,7 +7586,7 @@
           ref: str(m && m.ref).trim(),
         })),
       }))
-      .filter((c) => c.code.trim() || c.appearance.trim() || c.expressions.trim() || c.ref || (c.references && c.references.length));
+      .filter((c) => c.code.trim() || c.appearance.trim() || c.expressions.trim() || c.negative.trim() || c.ref || c.references.length || c.members.length || c.bgs.length);
     const bgs = bgList(s.bgs);
     const hadData = Array.isArray(s.chars) && s.chars.some((c) => c && String(c.code || "").trim());
     return {
@@ -7583,6 +7610,83 @@
   let genTemplateEditing = false;
   let genActiveChar = 0;
   let genSelection = { type: null, index: -1 };
+
+  let genWorks = [{ id: "default", name: "기본 작품", base: genState.base, baseNeg: genState.baseNeg, count: genState.count, chars: genState.chars, excluded: genState.excluded }];
+  let genWork = genWorks[0];
+
+  function allGenCharacters() {
+    return genWorks.flatMap((work) => work.chars);
+  }
+
+  function activateGenWork(work, inspect = true) {
+    if (genWork && genWorks.includes(genWork)) {
+      genWork.base = genState.base;
+      genWork.baseNeg = genState.baseNeg;
+      genWork.count = genState.count;
+    }
+    genWork = work;
+    genState.base = work.base;
+    genState.baseNeg = work.baseNeg;
+    genState.count = work.count;
+    genState.chars = work.chars;
+    genState.excluded = work.excluded;
+    genActiveChar = 0;
+    genEmoTwoUp = "";
+    genSelection = { type: inspect ? "work" : null, index: -1 };
+  }
+
+  function restoreGenWorks(stored) {
+    const str = (value) => String(value == null ? "" : value);
+    const byId = new Map();
+    for (const entry of Array.isArray(stored?.works) ? stored.works : []) {
+      const id = String(entry?.id || "").trim();
+      if (!id || byId.has(id)) continue;
+      const name = Store.normalizeTitle(entry.name, `작품 ${byId.size + 1}`);
+      const excluded = Array.isArray(entry.excluded) ? entry.excluded.map(String) : [];
+      const hasOwnBase = entry != null && (
+        Object.prototype.hasOwnProperty.call(entry, "base") ||
+        Object.prototype.hasOwnProperty.call(entry, "baseNeg") ||
+        Object.prototype.hasOwnProperty.call(entry, "count")
+      );
+      const base = hasOwnBase ? str(entry.base) : genState.base;
+      const baseNeg = hasOwnBase ? str(entry.baseNeg) : genState.baseNeg;
+      const count = hasOwnBase ? str(entry.count || "1") : genState.count;
+      byId.set(id, { id, name, base, baseNeg, count, chars: [], excluded });
+    }
+    if (!byId.size) {
+      byId.set("default", {
+        id: "default",
+        name: "기본 작품",
+        base: genState.base,
+        baseNeg: genState.baseNeg,
+        count: genState.count,
+        chars: [],
+        excluded: genState.excluded,
+      });
+    }
+    genWorks = Array.from(byId.values());
+    for (const ch of genState.chars) {
+      const owner = byId.get(ch.workId) || genWorks[0];
+      owner.chars.push(ch);
+      delete ch.workId;
+    }
+    genWork = null;
+    activateGenWork(byId.get(stored?.activeWorkId) || genWorks[0], false);
+  }
+
+  function generatorSnapshot() {
+    if (genWork) {
+      genWork.base = genState.base;
+      genWork.baseNeg = genState.baseNeg;
+      genWork.count = genState.count;
+    }
+    return {
+      ...genState,
+      activeWorkId: genWork.id,
+      works: genWorks.map(({ id, name, base, baseNeg, count, excluded }) => ({ id, name, base, baseNeg, count, excluded })),
+      chars: genWorks.flatMap((work) => work.chars.map((ch) => ({ ...ch, workId: work.id }))),
+    };
+  }
 
   function collectGenRaw() {
     return JSON.parse(JSON.stringify(genState));
@@ -7617,7 +7721,7 @@
     }
     if (!on) {
       // Start every character from the shared list, then let each one change.
-      for (const ch of genState.chars) {
+      for (const ch of allGenCharacters()) {
         if (!ch.bgs || !ch.bgs.length) ch.bgs = copy(genState.bgs);
       }
     }
@@ -7643,7 +7747,7 @@
     }
     if (!on) {
       // Keep what was built: characters without their own list take the shared one.
-      for (const ch of genState.chars) {
+      for (const ch of allGenCharacters()) {
         if (!ch.expressions.trim()) ch.expressions = genState.sharedExpressions;
       }
     }
@@ -7794,18 +7898,34 @@
       return;
     }
     await loadQueueState();
+    const hadItems = queueState.items.length > 0;
+    let unlinkedBase = false;
+    if (!hadItems) {
+      queueState.options.globalBase = base;
+      queueState.options.globalBaseNegative = baseNeg;
+      queueState.options.useGlobalBase = Boolean(String(base || "").trim() || String(baseNeg || "").trim());
+    } else if (queueState.options.useGlobalBase) {
+      const norm = (v) => Store.normalizePrompt(v).trim();
+      const curBase = norm(queueState.options.globalBase);
+      const curNeg = norm(queueState.options.globalBaseNegative);
+      const nextBase = norm(base);
+      const nextNeg = norm(baseNeg);
+      if (curBase !== nextBase || curNeg !== nextNeg) {
+        for (const existing of queueState.items) {
+          existing.basePrompt = Store.effectiveBase(existing, queueState.options);
+          existing.baseNegativePrompt = Store.effectiveBaseNegative(existing, queueState.options);
+        }
+        queueState.options.useGlobalBase = false;
+        unlinkedBase = true;
+      }
+    }
     queueState.items.push(...items);
     applySavedCharSort();
-    if (!String(queueState.options.globalBase || "").trim()) {
-      queueState.options.globalBase = base;
-    }
-    if (!String(queueState.options.globalBaseNegative || "").trim()) {
-      queueState.options.globalBaseNegative = baseNeg;
-    }
     selectedQueueId = items[0].id;
     await persistQueueState();
     setActiveTab("queue");
-    setStatus(`조합 ${items.length}개를 대기열에 넣었어요. (전체 ${queueState.items.length}개)`, "ok");
+    const baseNote = unlinkedBase ? " · 작품마다 베이스가 달라 항목별 베이스로 합쳤어요" : "";
+    setStatus(`조합 ${items.length}개를 대기열에 넣었어요. (전체 ${queueState.items.length}개)${baseNote}`, "ok");
     tourEvent("combo-queued");
   }
 
@@ -7853,22 +7973,24 @@
       chunks.push(items);
     }
     const stamp = Date.now();
+    const workSlug = genWorks.length > 1 && genWork?.name ? `${Store.sanitizeFileName(genWork.name, "")}-` : "";
     chunks.forEach((chunk, index) => {
       const envelope = Store.createExportEnvelope({ items: chunk, options }, {});
       const suffix = chunks.length > 1 ? `-${String(index + 1).padStart(2, "0")}` : "";
-      downloadJson(envelope, `nai-queue-combo-${stamp}${suffix}.json`);
+      downloadJson(envelope, `nai-queue-combo-${workSlug}${stamp}${suffix}.json`);
     });
     setStatus(`JSON ${chunks.length}개 파일로 내보냈어요. (전체 ${items.length}개)`, "ok");
   }
 
+  function flushGenSave() {
+    clearTimeout(genSaveTimer);
+    genSaveTimer = null;
+    return storageSet("local", { [GENERATOR_STORAGE_KEY]: generatorSnapshot() });
+  }
+
   function scheduleGenSave() {
-    if (genSaveTimer) {
-      clearTimeout(genSaveTimer);
-    }
-    genSaveTimer = setTimeout(() => {
-      genSaveTimer = null;
-      void storageSet("local", { [GENERATOR_STORAGE_KEY]: collectGenRaw() });
-    }, 400);
+    clearTimeout(genSaveTimer);
+    genSaveTimer = setTimeout(flushGenSave, 400);
   }
 
   async function loadGeneratorState() {
@@ -7880,8 +8002,7 @@
       void error;
     }
     genState = stored ? normalizeGenState(stored) : emptyGenState();
-    genActiveChar = 0;
-    genSelection = { type: null, index: -1 };
+    restoreGenWorks(stored);
     renderCombo();
   }
 
@@ -7915,6 +8036,14 @@
     const included = plan.filter((e) => !e.excluded);
     const perChar = genState.chars.map((_, ci) => included.filter((e) => e.ci === ci).length);
 
+    const workChips = genWorks.map((work, i) => {
+      const hasBase = Boolean(String(work.base || "").trim() || String(work.baseNeg || "").trim());
+      const tip = `${work.name} · 캐릭터 ${work.chars.length}명 · ${hasBase ? "공통 베이스 있음" : "공통 베이스 비어 있음"}`;
+      return `
+      <button type="button" class="ias-chip ias-work-tab" data-work-index="${i}" data-active="${work === genWork}" data-selected="${genSelection.type === "work" && work === genWork}" aria-pressed="${work === genWork}" title="${escapeAttr(tip)}">
+        <span>${escapeHtml(work.name)}</span><span class="ias-chip-count">${work.chars.length}</span>
+      </button>`;
+    }).join("");
     const charChips = genState.chars.map((ch, i) => {
       const refCnt = collectGenCharReferences(ch, genState.chars).length;
       const badgeTxt = `${ch.noSolo ? "짝용" : perChar[i]}${refCnt ? `·R${refCnt}` : ""}`;
@@ -7930,8 +8059,10 @@
 
     const basePreview = String(genState.base || "").replace(/\s+/g, " ").trim();
     ui.comboPickers.innerHTML = `
+      <span class="ias-picker-label">작품</span>
+      <div class="ias-chips" role="group" aria-label="작품">${workChips}<button type="button" class="ias-chip-add" data-add="work" aria-label="작품 추가" title="새 작품 추가">+</button></div>
       <span class="ias-picker-label">베이스</span>
-      <div class="ias-chips"><button type="button" class="ias-chip ias-base-chip" data-common="1" data-selected="${!genSelection.type}" title="베이스 프롬프트 · 네거티브 · 장수를 오른쪽에서 고쳐요"><b>공통 베이스</b><span class="ias-base-preview">${escapeHtml(basePreview || "비어 있어요 · 눌러서 쓰기")}</span></button></div>
+      <div class="ias-chips"><button type="button" class="ias-chip ias-base-chip" data-common="1" data-selected="${!genSelection.type}" title="이 작품(${escapeAttr(genWork.name)})의 베이스 프롬프트 · 네거티브 · 장수를 오른쪽에서 고쳐요"><b>공통 베이스</b><span class="ias-base-preview">${escapeHtml(basePreview || "비어 있어요 · 눌러서 쓰기")}</span></button></div>
       <span class="ias-picker-label">캐릭터</span>
       <div class="ias-chips">${charChips}<button type="button" class="ias-chip-add ias-chip-round" data-add="char" data-tour="combo-add-char" aria-label="캐릭터 추가">+</button></div>
       <span class="ias-picker-label">배경</span>
@@ -7986,7 +8117,8 @@
       }
     }
     const parts = genState.chars.map((ch, i) => `${charDisplayName(ch, i)} ${perChar[i]}`).filter((_, i) => perChar[i] > 0);
-    ui.comboSummary.textContent = included.length ? `전체 ${included.length}개${parts.length > 1 ? ` · ${parts.join(" + ")}` : ""}` : comboEmptyReason(plan);
+    ui.comboSummary.textContent = included.length ? `${genWork.name} · ${included.length}개${parts.length > 1 ? ` · ${parts.join(" + ")}` : ""}` : comboEmptyReason(plan);
+    ui.comboSummary.title = ui.comboSummary.textContent;
     ui.genAppendButton.querySelector("span").textContent = included.length ? `대기열에 ${included.length}개 넣기` : "대기열에 넣기";
     ui.genAppendButton.disabled = !included.length;
     ui.genReplaceButton.disabled = !included.length;
@@ -8130,13 +8262,117 @@
     scheduleGenSave();
   }
 
+  function workMoveControls(multiple) {
+    if (genWorks.length < 2 || !genWork.chars.length) return "";
+    const choices = genWorks.map((work, i) => work === genWork ? "" : `<option value="${i}">${escapeHtml(work.name)}</option>`).join("");
+    return `<div class="ias-field ias-work-transfer">
+      <label for="ias-work-dest">${multiple ? "캐릭터 옮기기" : "이 캐릭터 옮기기"}</label>
+      ${multiple ? `<div class="ias-work-list">${genWork.chars.map((ch, i) => `<label><input type="checkbox" data-work-char="${i}">${escapeHtml(charDisplayName(ch, i))}</label>`).join("")}</div>` : ""}
+      <div class="ias-work-actions"><select id="ias-work-dest" class="ias-input" aria-label="옮길 작품">${choices}</select>
+      <button type="button" class="ias-btn secondary small" data-work-move>이동</button></div>
+    </div>`;
+  }
+
+  async function moveGenCharacters() {
+    const source = genWork;
+    const dest = genWorks[Number(ui.comboInspector.querySelector("#ias-work-dest")?.value)];
+    if (!dest || dest === source) return;
+    const selected = genSelection.type === "char" ? [source.chars[genSelection.index]]
+      : Array.from(ui.comboInspector.querySelectorAll("[data-work-char]:checked"), (el) => source.chars[Number(el.dataset.workChar)]);
+    if (!selected.length) {
+      setStatus("옮길 캐릭터를 선택해 주세요.", "warn");
+      return;
+    }
+    // Linked characters share looks and references. Keep both ends of each link together.
+    const group = new Set(selected);
+    const links = new Map(source.chars.map((ch) => [ch, new Set()]));
+    for (const ch of source.chars) {
+      for (const person of [ch, ...(ch.members || [])]) {
+        const partner = genCharByName(person.ref, source.chars);
+        if (!partner) continue;
+        links.get(ch).add(partner);
+        links.get(partner).add(ch);
+      }
+    }
+    for (const ch of group) for (const partner of links.get(ch)) group.add(partner);
+    const moving = source.chars.filter((ch) => group.has(ch));
+    const collision = moving.find((ch) => genCharByName(ch.code, dest.chars));
+    if (collision) {
+      setStatus(`‘${dest.name}’에 ‘${collision.code}’가 이미 있어요. 먼저 이름을 바꿔 주세요.`, "warn");
+      return;
+    }
+    const names = moving.map((ch) => charDisplayName(ch, source.chars.indexOf(ch)));
+    const ok = await iosAlert({
+      title: `‘${dest.name}’으로 ${moving.length}명을 옮길까요?`,
+      message: (moving.length > selected.length ? "연결된 인물도 함께 옮겨요. " : "") + names.slice(0, 6).join(", ") + (names.length > 6 ? " 외 " + (names.length - 6) + "명" : ""),
+      buttons: [{ label: "취소", value: false, cancel: true }, { label: "이동", value: true, primary: true }],
+    });
+    if (!ok || genWork !== source || !genWorks.includes(dest)) return;
+    const keys = new Set(names.map((name) => Store.sanitizeFileName(name, "").trim() || name));
+    const follows = (key) => keys.has(key.split(COMBO_KEY_SEP)[0]);
+    dest.excluded = [...new Set([...dest.excluded, ...source.excluded.filter(follows)])];
+    source.excluded = source.excluded.filter((key) => !follows(key));
+    source.chars = source.chars.filter((ch) => !group.has(ch));
+    dest.chars.push(...moving);
+    activateGenWork(source);
+    comboChanged({ inspector: true });
+    setStatus(`‘${dest.name}’으로 캐릭터 ${moving.length}명을 옮겼어요.`, "ok");
+  }
+
+  function copyBaseFromWorkSelect() {
+    const others = genWorks
+      .map((work, i) => ({ work, i }))
+      .filter(({ work }) => work !== genWork && (String(work.base || "").trim() || String(work.baseNeg || "").trim()));
+    if (!others.length) return "";
+    return `<select class="ias-input ias-copy-base" aria-label="다른 작품에서 공통 베이스 복사"><option value="">다른 작품에서 공통 베이스 복사…</option>${others.map(({ work, i }) => `<option value="${i}">${escapeHtml(work.name)} (장수 ${escapeHtml(work.count || "1")})</option>`).join("")}</select>`;
+  }
+
+  function workBaseFieldsHtml({ includeSplit = true } = {}) {
+    return `
+      ${inspectorField("베이스 프롬프트", 'data-gfield="base"', genState.base, { rows: 3, placeholder: "이 작품 조합 공통" })}
+      ${inspectorField("베이스 네거티브", 'data-gfield="baseNeg"', genState.baseNeg, { rows: 2, placeholder: "비우면 없음" })}
+      <div class="ias-stack">
+        ${inspectorField("조합 하나당 장수", 'data-gfield="count" inputmode="numeric"', genState.count)}
+        ${includeSplit ? inspectorField("내보낼 때 파일 하나에 최대 (0 = 제한 없음)", 'data-gfield="split" inputmode="numeric"', genState.split) : ""}
+      </div>
+      ${copyBaseFromWorkSelect()}`;
+  }
+
+  async function removeActiveGenWork() {
+    if (genWorks.length < 2 || genWork.chars.length) return;
+    const targetWork = genWork;
+    const hasBase = Boolean(String(targetWork.base || "").trim() || String(targetWork.baseNeg || "").trim());
+    if (hasBase) {
+      const ok = await iosAlert({
+        title: `‘${targetWork.name}’ 작품을 지울까요?`,
+        message: "이 작품에 적어 둔 공통 베이스도 함께 지워져요.",
+        buttons: [{ label: "취소", value: false, cancel: true }, { label: "지우기", value: true, primary: true }],
+      });
+      if (!ok || genWork !== targetWork || targetWork.chars.length || genWorks.length < 2) return;
+    }
+    const index = genWorks.indexOf(targetWork);
+    if (index < 0) return;
+    genWorks.splice(index, 1);
+    activateGenWork(genWorks[Math.max(0, index - 1)]);
+    comboChanged({ inspector: true });
+  }
+
   function renderComboInspector() {
     if (!ui.comboInspector) {
       return;
     }
     const { type, index } = genSelection;
     let html = "";
-    if (type === "char" && genState.chars[index]) {
+    if (type === "work") {
+      html = `
+        <div class="ias-insp-head"><button type="button" class="ias-insp-back" data-insp-back="1">${icon("chevron", 14)}<span>공통 베이스</span></button><span class="ias-insp-kicker">작품 · 캐릭터 ${genWork.chars.length}명</span><span class="ias-insp-title">${escapeHtml(genWork.name)}</span></div>
+        ${inspectorField("작품 이름", `data-work-name="${escapeAttr(genWork.name)}" maxlength="80" data-autofocus="true"`, genWork.name)}
+        ${workBaseFieldsHtml({ includeSplit: false })}
+        <p class="ias-hint" style="margin-top:8px;">이 작품의 공통 베이스와 캐릭터만 조합해 대기열에 넣어요. 「모든 캐릭터 공통」을 켠 배경·표정은 작품끼리 같이 써요.</p>
+        ${workMoveControls(true)}
+        <div class="ias-insp-spacer"></div>
+        ${genWorks.length < 2 ? "" : genWork.chars.length ? '<p class="ias-hint">캐릭터를 모두 옮기면 이 작품을 지울 수 있어요.</p>' : '<button type="button" class="ias-insp-delete" data-work-remove>빈 작품 지우기</button>'}`;
+    } else if (type === "char" && genState.chars[index]) {
       const ch = genState.chars[index];
       // a person = written here, or another character (외형 · 네거티브 follow it)
       const others = genState.chars.map((c, i) => ({ c, i })).filter(({ c, i }) => i !== index && String(c.code || "").trim());
@@ -8184,6 +8420,7 @@
         </div>
         <div class="ias-form-row ias-solo-row"><label for="ias-solo-${index}">이 캐릭터 혼자 뽑기<small>끄면 다른 캐릭터의 2인 짝에 불러오는 용도로만 써요</small></label><label class="ias-switch"><input id="ias-solo-${index}" type="checkbox" data-cfield="noSolo" ${ch.noSolo ? "" : "checked"}><span class="ias-slider"></span></label></div>
         ${copyFromSelect("char")}
+        ${workMoveControls(false)}
         <div class="ias-insp-spacer"></div>
         <button type="button" class="ias-insp-delete" data-delete="char">이 캐릭터 지우기</button>`;
     } else if (type === "bg" && bgOwnerList()?.[index]) {
@@ -8213,14 +8450,9 @@
     if (!html) {
       genSelection = { type: null, index: -1 };
       html = `
-        <div class="ias-insp-head"><span class="ias-insp-kicker">조합 전체</span><span class="ias-insp-title">공통 베이스</span></div>
-        <p class="ias-hint" style="margin-bottom:12px;">칩을 누르면 여기서 태그를 고쳐요.</p>
-        ${inspectorField("베이스 프롬프트", 'data-gfield="base"', genState.base, { rows: 3, placeholder: "모든 조합 공통" })}
-        ${inspectorField("베이스 네거티브", 'data-gfield="baseNeg"', genState.baseNeg, { rows: 2, placeholder: "비우면 없음" })}
-        <div class="ias-stack">
-          ${inspectorField("조합 하나당 장수", 'data-gfield="count" inputmode="numeric"', genState.count)}
-          ${inspectorField("내보낼 때 파일 하나에 최대 (0 = 제한 없음)", 'data-gfield="split" inputmode="numeric"', genState.split)}
-        </div>`;
+        <div class="ias-insp-head"><span class="ias-insp-kicker">${escapeHtml(genWork.name)} · 작품 공통</span><span class="ias-insp-title">공통 베이스</span></div>
+        <p class="ias-hint" style="margin-bottom:12px;">이 작품에만 들어가는 공통 베이스예요. 다른 작품은 각자 따로 기억해요.</p>
+        ${workBaseFieldsHtml({ includeSplit: true })}`;
     }
     ui.comboInspector.innerHTML = html;
     if (type === "char" && genState.chars[index]) {
@@ -8281,6 +8513,28 @@
       renderCombo();
       return;
     }
+    const workTab = target.closest("[data-work-index]");
+    if (workTab) {
+      const work = genWorks[Number(workTab.dataset.workIndex)];
+      if (work) {
+        if (work === genWork && genSelection.type === "work") {
+          genSelection = { type: null, index: -1 };
+          renderCombo();
+        } else {
+          activateGenWork(work);
+          comboChanged({ inspector: true });
+        }
+      }
+      return;
+    }
+    if (target.closest("[data-work-move]")) {
+      void moveGenCharacters();
+      return;
+    }
+    if (target.closest("[data-work-remove]")) {
+      void removeActiveGenWork();
+      return;
+    }
     const chip = target.closest(".ias-chip[data-kind]");
     if (chip) {
       const kind = chip.dataset.kind;
@@ -8295,7 +8549,13 @@
     const add = target.closest("[data-add]");
     if (add) {
       const kind = add.dataset.add;
-      if (kind === "char") {
+      if (kind === "work") {
+        let n = 1;
+        while (genWorks.some((work) => work.name === `새 작품 ${n}`)) n += 1;
+        const work = { id: `w_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`, name: `새 작품 ${n}`, base: "", baseNeg: "", count: "1", chars: [], excluded: [] };
+        genWorks.push(work);
+        activateGenWork(work);
+      } else if (kind === "char") {
         genState.chars.push({ code: "", appearance: "", expressions: "", negative: "", members: [], bgs: genState.bgShared !== false ? [] : genState.bgs.map((b) => ({ ...b })) });
         genActiveChar = genState.chars.length - 1;
         genSelection = { type: "char", index: genActiveChar };
@@ -8325,7 +8585,7 @@
         set.add(key);
         tourEvent("combo-excluded");
       }
-      genState.excluded = Array.from(set);
+      genWork.excluded = genState.excluded = Array.from(set);
       comboChanged();
       return;
     }
@@ -8429,8 +8689,18 @@
       setEmotionAction(value, current);
       return;
     }
-    if (el.dataset.gfield) {
+    if (el.matches("[data-work-name]") && type === "work") {
+      const name = Store.normalizeTitle(value, "");
+      if (name && !genWorks.some((work) => work !== genWork && work.name === name)) {
+        genWork.name = name;
+        ui.comboInspector.querySelector(".ias-insp-title").textContent = name;
+      }
+      el.setAttribute("aria-invalid", String(name !== genWork.name));
+    } else if (el.dataset.gfield) {
       genState[el.dataset.gfield] = value;
+      if (genWork && (el.dataset.gfield === "base" || el.dataset.gfield === "baseNeg" || el.dataset.gfield === "count")) {
+        genWork[el.dataset.gfield] = value;
+      }
     } else if (el.dataset.cfield && genState.chars[index]) {
       const field = el.dataset.cfield;
       if (field === "noSolo") {
@@ -8513,6 +8783,18 @@
     if (!(el instanceof Element)) {
       return;
     }
+    if (el.matches("[data-work-name]")) {
+      if (el.getAttribute("aria-invalid") === "true") {
+        genWork.name = el.dataset.workName;
+        ui.comboInspector.querySelector(".ias-insp-title").textContent = genWork.name;
+        comboChanged();
+        setStatus("작품 이름은 비워 두거나 중복해서 쓸 수 없어요.", "warn");
+      }
+      el.dataset.workName = genWork.name;
+      el.value = genWork.name;
+      el.removeAttribute("aria-invalid");
+      return;
+    }
     if (el === ui.comboNameSelect) {
       if (el.value === "template") {
         // Start from the rule in use, written out as a template.
@@ -8544,6 +8826,18 @@
       setSharedEmotions(el.checked);
       setStatus(el.checked ? "표정을 모든 캐릭터가 같이 써요." : "이제 캐릭터마다 표정을 따로 정해요.", "ok");
       comboChanged({ inspector: true });
+      return;
+    }
+    if (el.classList.contains("ias-copy-base") && el.value !== "") {
+      const from = genWorks[Number(el.value)];
+      el.value = "";
+      if (from && from !== genWork) {
+        genWork.base = genState.base = from.base;
+        genWork.baseNeg = genState.baseNeg = from.baseNeg;
+        genWork.count = genState.count = from.count;
+        setStatus(`‘${from.name}’의 공통 베이스를 가져왔어요.`, "ok");
+        comboChanged({ inspector: true });
+      }
       return;
     }
     if (el.classList.contains("ias-copy-emos") && el.value !== "") {
@@ -9942,6 +10236,8 @@
   const BACKUP_SKIP_LOCAL_KEYS = new Set([AUTO_BACKUP_META_KEY, "naiAutoSaver.avgImageMs", UI_STORAGE_KEY]);
 
   async function collectBackupData() {
+    if (genSaveTimer) await flushGenSave();
+    if (queueSaveTimer) await flushQueueSave();
     const local = await storageGet("local", null);
     const sync = await storageGet("sync", null);
     const outLocal = {};
@@ -10030,6 +10326,15 @@
       return;
     }
     const local = { ...parsed.local };
+    // Do not write the previous tab's draft over a just-restored backup on pagehide.
+    if (local[GENERATOR_STORAGE_KEY]) {
+      clearTimeout(genSaveTimer);
+      genSaveTimer = null;
+    }
+    if (local[QUEUE_STORAGE_KEY]) {
+      clearTimeout(queueSaveTimer);
+      queueSaveTimer = null;
+    }
     delete local[AUTO_BACKUP_META_KEY];
     // A backup made before 1.23.3 keeps the progress inside the queue only.
     if (local[QUEUE_STORAGE_KEY] && !local[QUEUE_PROGRESS_KEY]) {
@@ -11070,7 +11375,7 @@
   function knownBackgroundNames() {
     const names = new Set();
     for (const bg of genState.bgs || []) if (bg.code.trim()) names.add(bg.code.trim());
-    for (const ch of genState.chars || []) for (const bg of ch.bgs || []) if (bg.code.trim()) names.add(bg.code.trim());
+    for (const ch of allGenCharacters()) for (const bg of ch.bgs || []) if (bg.code.trim()) names.add(bg.code.trim());
     return names;
   }
   function itemAxes(item, bgNames = knownBackgroundNames()) {
@@ -11197,7 +11502,8 @@
     if (s.steps != null) parts.push(`${s.steps}스텝`);
     if (s.guidance != null) parts.push(`가이던스 ${s.guidance}`);
     if (s.effort) parts.push(s.effort === "high" ? "High" : "Medium");
-    parts.push(Store.RESOLUTIONS[s.resolution || "landscape"].label);
+    const size = Store.resolveResolution(s.resolution);
+    parts.push(!size ? "화면 그대로" : size.custom ? `커스텀 ${size.width}×${size.height}` : size.label);
     const refCnt = activeRefCount(item.references);
     if (refCnt > 0) parts.push(`레퍼 ${refCnt}`);
     return parts.join("·");
@@ -11304,6 +11610,73 @@
     el.dataset.field = field;
     el.value = value || "";
     return el;
+  }
+
+  function setupResolutionEditor(gen, item, disabled) {
+    const select = gen.querySelector('[data-field="resolution"]');
+    const custom = gen.querySelector(".ias-custom-size");
+    const width = custom.querySelector('[data-dim="width"]');
+    const height = custom.querySelector('[data-dim="height"]');
+    const hint = custom.querySelector(".ias-hint");
+    const applyAll = gen.querySelector("[data-resolution-all]");
+    const initial = Store.resolveResolution(item.resolution);
+    select.value = initial?.custom ? "custom" : (item.resolution || "landscape");
+    const fill = (size) => {
+      width.value = String(size.width);
+      height.value = String(size.height);
+    };
+    const refresh = () => {
+      custom.hidden = select.value !== "custom";
+      const key = custom.hidden ? select.value : Store.normalizeResolution(`custom:${width.value}x${height.value}`);
+      if (applyAll) applyAll.disabled = disabled || !key;
+      const paid = key && Store.resolveResolution(key)?.anlas;
+      hint.textContent = !key ? "64의 배수로 입력해 주세요" : paid ? "64 단위 · Anlas 주의" : "64 단위 (px)";
+      hint.classList.toggle("ias-size-warning", !key || Boolean(paid));
+      return key;
+    };
+    fill(initial || Store.RESOLUTIONS.landscape);
+    refresh();
+    const edit = (event) => {
+      const current = getSelectedQueueItem();
+      if (disabled || queueRun.active || current?.id !== item.id) return;
+      if (select.value === "custom" && custom.hidden && current.resolution === "screen") {
+        const screenKey = Store.normalizeResolution(`${findScreenNumber("Width")?.value}x${findScreenNumber("Height")?.value}`);
+        if (screenKey) fill(Store.resolveResolution(screenKey));
+      }
+      const key = refresh();
+      // While typing e.g. 1280, 128 is also valid. Never persist that partial input.
+      if (event.type === "input" && event.target !== select) return;
+      if (!key) {
+        if (event.type === "change") {
+          fill(Store.resolveResolution(current.resolution) || Store.RESOLUTIONS.landscape);
+          refresh();
+          setStatus("가로와 세로는 64의 배수로 입력해 주세요. 마지막으로 유효한 크기를 유지했어요.", "warn");
+        }
+        return;
+      }
+      if (key === current.resolution) return;
+      current.resolution = key;
+      afterQueueItemEdit(current);
+    };
+    for (const field of [select, width, height]) {
+      field.addEventListener("input", edit);
+      field.addEventListener("change", edit);
+    }
+    applyAll?.addEventListener("click", async () => {
+      const key = refresh();
+      if (!key || disabled || queueRun.active) return;
+      const size = Store.resolveResolution(key);
+      const label = size ? `${size.label} ${size.width}×${size.height}` : "화면 그대로";
+      const ok = await iosAlert({
+        title: "해상도를 모두 바꿀까요?",
+        message: `대기열 ${queueState.items.length}개 항목의 해상도를 ‘${label}’로 맞춰요.${size?.anlas ? " Anlas가 차감될 수 있어요." : ""}`,
+        buttons: [{ label: "취소", value: false, cancel: true }, { label: "전체 적용", value: true, primary: true }],
+      });
+      if (!ok || queueRun.active || !gen.isConnected) return;
+      for (const entry of queueState.items) entry.resolution = key;
+      await persistQueueState();
+      if (!queueSave.failed) setStatus(`전체 ${queueState.items.length}개 항목에 ‘${label}’를 적용했어요.`, "ok");
+    });
   }
 
   function renderQueueEditor() {
@@ -11529,9 +11902,23 @@
     toCommon.addEventListener("click", () => selectQueueView("common"));
     const gen = document.createElement("div");
     gen.className = "ias-qsettings";
-    gen.innerHTML = `<label>스텝<input class="ias-input" type="number" min="1" max="50" step="1" data-field="steps" placeholder="화면"></label><label>가이던스<input class="ias-input" type="number" min="0" max="10" step="0.1" data-field="guidance" placeholder="화면"></label><label>시드<input class="ias-input ias-seed-input" type="text" inputmode="numeric" data-field="seed" placeholder="랜덤" title="비우면 매번 랜덤 · 숫자를 넣으면 이 항목 그림은 모두 이 시드"></label><label>Effort<select class="ias-input" data-field="effort"><option value="">화면 그대로</option><option value="high">High</option><option value="medium">Medium</option></select></label><label>모델<select class="ias-input" data-field="model"><option value="">화면 그대로</option>${["4.5", "4.5-curated", "5", "5-curated"].map((key) => `<option value="${key}">${Store.QUEUE_MODELS[key].label}</option>`).join("")}</select></label><label>해상도<select class="ias-input" data-field="resolution">${Object.entries(Store.RESOLUTIONS).map(([key, r]) => `<option value="${key}">${r.label} ${r.width}×${r.height}${r.anlas ? " (Anlas)" : ""}</option>`).join("")}</select></label>`;
+    gen.innerHTML = `<label>스텝<input class="ias-input" type="number" min="1" max="50" step="1" data-field="steps" placeholder="화면"></label><label>가이던스<input class="ias-input" type="number" min="0" max="10" step="0.1" data-field="guidance" placeholder="화면"></label><label>시드<input class="ias-input ias-seed-input" type="text" inputmode="numeric" data-field="seed" placeholder="랜덤" title="비우면 매번 랜덤 · 숫자를 넣으면 이 항목 그림은 모두 이 시드"></label><label>Effort<select class="ias-input" data-field="effort"><option value="">화면 그대로</option><option value="high">High</option><option value="medium">Medium</option></select></label><label>모델<select class="ias-input" data-field="model"><option value="">화면 그대로</option>${["4.5", "4.5-curated", "5", "5-curated"].map((key) => `<option value="${key}">${Store.QUEUE_MODELS[key].label}</option>`).join("")}</select></label>
+      <div class="ias-resolution">
+        <label>해상도<select class="ias-input" data-field="resolution">
+          <option value="screen" title="이 항목을 생성할 때 NovelAI에 설정된 해상도를 그대로 써요.">화면 그대로</option>
+          <option value="custom">커스텀</option>
+          ${Object.entries(Store.RESOLUTIONS).map(([key, r]) => `<option value="${key}">${r.label} ${r.width}×${r.height}${r.anlas ? " (Anlas)" : ""}</option>`).join("")}
+        </select></label>
+        ${queueState.items.length > 1 ? `<button type="button" class="ias-text-btn" data-resolution-all title="현재 해상도를 대기열 전체에 적용해요">전체 적용</button>` : ""}
+        <div class="ias-custom-size" hidden>
+          <label>가로<input class="ias-input" type="number" inputmode="numeric" min="64" max="9984" step="64" required data-dim="width"></label>
+          <span aria-hidden="true">×</span>
+          <label>세로<input class="ias-input" type="number" inputmode="numeric" min="64" max="9984" step="64" required data-dim="height"></label>
+          <span class="ias-hint" role="status"></span>
+        </div>
+      </div>`;
     gen.querySelector('[data-field="model"]').value = item.model || "";
-    gen.querySelector('[data-field="resolution"]').value = item.resolution || "landscape";
+    setupResolutionEditor(gen, item, disabled);
     gen.querySelector('[data-field="steps"]').value = item.steps != null ? String(item.steps) : "";
     gen.querySelector('[data-field="guidance"]').value = item.guidance != null ? String(item.guidance) : "";
     gen.querySelector('[data-field="effort"]').value = item.effort || "";
@@ -11777,7 +12164,7 @@
       return;
     }
     const field = target.dataset?.field;
-    if (!field || field === "_none") {
+    if (!field || field === "_none" || field === "resolution") {
       return;
     }
     if (field === "globalBase" || field === "globalBaseNegative") {
@@ -11804,10 +12191,10 @@
       item.characterPrompt = target.value;
     } else if (field === "negativePrompt") {
       item.negativePrompt = target.value;
-    } else if (field === "steps" || field === "guidance" || field === "effort" || field === "resolution" || field === "model" || field === "seed") {
+    } else if (field === "steps" || field === "guidance" || field === "effort" || field === "model" || field === "seed") {
       delete item[field];
       Object.assign(item, Store.normalizeSettings({ [field]: target.value }));
-      if (event.type === "change" && field !== "effort" && field !== "resolution" && field !== "model") target.value = item[field] != null ? String(item[field]) : "";
+      if (event.type === "change" && field !== "effort" && field !== "model") target.value = item[field] != null ? String(item[field]) : "";
     } else if (field === "count") {
       const numeric = Number.parseInt(target.value, 10);
       if (event.type === "input" && !Number.isFinite(numeric)) {
@@ -11826,10 +12213,13 @@
     if (queueSaveTimer) {
       clearTimeout(queueSaveTimer);
     }
-    queueSaveTimer = setTimeout(() => {
-      queueSaveTimer = null;
-      void saveQueueToStore(Store.normalizeState(queueState));
-    }, 300);
+    queueSaveTimer = setTimeout(flushQueueSave, 300);
+  }
+
+  function flushQueueSave() {
+    clearTimeout(queueSaveTimer);
+    queueSaveTimer = null;
+    return saveQueueToStore(Store.normalizeState(queueState));
   }
 
 
@@ -12935,7 +13325,7 @@
       .ias-combo-inspector .ias-field { margin-bottom: 10px; }
       .ias-combo-inspector .ias-row { gap: 8px; }
       @container iaswin (max-width: 720px) {
-        .ias-combo { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+        .ias-combo { display: block; overflow-y: auto; }
         .ias-combo-main { overflow: visible; }
         .ias-combo-inspector { overflow: visible; border-left: none; border-top: 0.5px solid var(--border); }
       }
@@ -12947,6 +13337,15 @@
         padding: 0 10px; font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
       }
       .ias-chip-round { border-radius: 13px; padding: 0 12px; }
+      .ias-work-tab { max-width: 100%; }
+      .ias-work-tab > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+      .ias-work-transfer { margin-top: 12px; }
+      .ias-work-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+      .ias-work-transfer select { min-width: 0; height: 28px; padding: 3px 5px; }
+      .ias-work-list { max-height: 180px; overflow-y: auto; border: 1px solid var(--border); border-radius: 7px; padding: 4px; }
+      .ias-work-list label { display: flex; align-items: center; gap: 6px; padding: 4px; cursor: pointer; overflow-wrap: anywhere; }
+      .ias-work-list input { margin: 0; accent-color: var(--accent); flex: none; }
+      [data-work-name][aria-invalid="true"] { border-color: var(--warn); }
       .ias-chip[data-active="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: 650; box-shadow: inset 0 0 0 1px var(--accent-ring); }
       .ias-chip-count { font-size: 11.5px; opacity: 0.8; font-variant-numeric: tabular-nums; }
       .ias-chip[data-selected="true"] { box-shadow: 0 0 0 2px var(--accent); font-weight: 650; }
@@ -13021,7 +13420,7 @@
       .ias-pp-row span { color: var(--text2); word-break: break-word; }
       .ias-insp-spacer { flex: 1; min-height: 12px; }
       .ias-insp-delete { align-self: flex-start; border: none; background: transparent; color: var(--danger); font-size: 12.5px; padding: 4px 0; cursor: pointer; }
-      .ias-copy-emos { margin-top: 8px; height: 26px; padding: 0 6px; }
+      .ias-copy-emos, .ias-copy-base { margin-top: 8px; height: 26px; padding: 0 6px; }
       .ias-combo-foot { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 10px 16px 10px 20px; border-top: 0.5px solid var(--border); flex-wrap: wrap; }
       .ias-select {
         height: 24px; border-radius: 5px; border: 0.5px solid var(--field-border); background: var(--elev); color: var(--text);
@@ -13342,11 +13741,26 @@
       .ias-memo-trash-list { display: flex; flex-direction: column; gap: 6px; }
 
       /* 대기열 항목 스텝 · 가이던스 · Effort */
-      .ias-qsettings { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 2px 0 8px; font-size: 12px; color: var(--text2); }
-      .ias-qsettings label { display: inline-flex; align-items: center; gap: 6px; }
+      .ias-qsettings { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin: 2px 0 8px; font-size: 12px; color: var(--text2); container: qsettings / inline-size; }
+      .ias-qsettings label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; min-width: 0; }
       .ias-qsettings input.ias-input { width: 64px; text-align: right; }
       .ias-qsettings input.ias-seed-input { width: 104px; }
       .ias-qsettings select.ias-input { height: 28px; }
+      .ias-resolution, .ias-custom-size { display: flex; width: 100%; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+      .ias-resolution .ias-text-btn { color: var(--accent-text); white-space: nowrap; padding: 0 5px; }
+      .ias-resolution > label { flex: 1 1 145px; max-width: 100%; }
+      .ias-resolution select.ias-input { flex: 1; min-width: 0; }
+      .ias-custom-size[hidden] { display: none; }
+      .ias-custom-size input.ias-input { width: 76px; }
+      .ias-custom-size input:invalid { border-color: var(--warn); }
+      .ias-custom-size .ias-size-warning { color: var(--warn); }
+      @container qsettings (max-width: 365px) {
+        .ias-qsettings input.ias-seed-input { width: 78px; }
+        .ias-custom-size input.ias-input { width: 68px; }
+      }
+      @container qsettings (max-width: 220px) {
+        .ias-custom-size > span[aria-hidden] { display: none; }
+      }
 
       /* 폴더 i2i */
       .ias-i2i-text-row { padding-top: 0; }
@@ -14095,6 +14509,8 @@
       }
     });
     window.addEventListener("pagehide", () => {
+      if (genSaveTimer) void flushGenSave();
+      if (queueSaveTimer) void flushQueueSave();
       if (memoDraftTimer) {
         writePageLocal(MEMO_DRAFT_LS_KEY, snapshotMemoDraft());
       }
