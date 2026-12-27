@@ -107,17 +107,8 @@
     }
     return url;
   }
-  // 보관함 재생성 (NovelAI 패널): a picture made again from a record keeps
-  // the record's 셀렉 label.
-  let regenProtect = false;
-  function adoptRegenLabel(entry) {
-    if (!entry?.regenLabel || !cullLoaded || state.cull.get(entry.id)?.label) return false;
-    state.cull.set(entry.id, { label: entry.regenLabel });
-    return true;
-  }
   function upsert(entry) {
     fixChar(entry);
-    if (adoptRegenLabel(entry)) saveCull();
     invalidateGroups();
     dataVersion += 1;
     const list = entry.source === "dropped" ? state.dropped : state.entries;
@@ -1561,12 +1552,10 @@
       banner.append(
         el("div", { class: "banner-text" }, [
           el("strong", { text: `연결한 폴더에 없는 그림 ${gone.length.toLocaleString("ko-KR")}장이 목록에 남아 있어요` }),
-          el("span", { text: regenProtect
-            ? `「보관함 기록 지키기」가 켜져 있어서 목록에서 빼지 않아요. NovelAI 패널 › 기록 재생성에서 다시 만든 뒤 끄면 돼요.`
-            : `예전에 보관함에 들어온 뒤 지워지거나 옮겨진 그림이에요 (${folders.slice(0, 3).join(", ")}${folders.length > 3 ? ` 외 ${folders.length - 3}곳` : ""}). 파일은 건드리지 않고 목록에서만 빼요.` }),
+          el("span", { text: `예전에 보관함에 들어온 뒤 지워지거나 옮겨진 그림이에요 (${folders.slice(0, 3).join(", ")}${folders.length > 3 ? ` 외 ${folders.length - 3}곳` : ""}). 파일은 건드리지 않고 목록에서만 빼요.` }),
         ]),
-        regenProtect ? el("span", { class: "banner-text", text: "" }) : el("button", { class: "btn small", type: "button", text: "목록에서 빼기", onclick: async () => {
-          if (cullNotReady() || regenProtect) return;
+        el("button", { class: "btn small", type: "button", text: "목록에서 빼기", onclick: async () => {
+          if (cullNotReady()) return;
           const list = state.pendingGone || [];
           state.pendingGone = null;
           await rememberGone(list);
@@ -4013,11 +4002,6 @@
     syncing = true;
     lastSync = Date.now();
     try {
-      try {
-        regenProtect = (await chrome.storage.local.get("regenProtect")).regenProtect === true;
-      } catch (error) {
-        void error;
-      }
       const found = new Map(); // path inside the linked folder → handle
       // _셀렉 is looked at too: pictures moved there by 「폴더로 나눠 저장」 and
       // later deleted or moved away in 탐색기 used to stay in the list for good
@@ -4056,7 +4040,7 @@
       // Same name + size showing up elsewhere = the file was moved: follow it.
       const goneBySig = new Map();
       for (const e of gone) if (e.bytes) goneBySig.set(pictureSig(e.name, e.bytes), e);
-      if (!sizesChecked && !regenProtect) {
+      if (!sizesChecked) {
         sizesChecked = true;
         const stale = [];
         for (const e of files) {
@@ -4134,10 +4118,9 @@
         saveCull();
         render();
       };
-      const massive = regenProtect || (gone.length > 30 && gone.length > coveredCount * 0.3);
+      const massive = gone.length > 30 && gone.length > coveredCount * 0.3;
       let dropped = 0;
-      // 재생성용 기록 지키기: records of missing files stay, whatever the count
-      if (gone.length && !regenProtect && (!massive || (!quiet && await confirmDialog(`폴더에 없는 그림 ${gone.length.toLocaleString("ko-KR")}장`, "보관함에는 있는데 연결한 폴더에서 파일을 찾을 수 없어요 (지웠거나, 이름이 바뀌었거나, 옮겼어요). 목록에서 뺄까요? 파일은 건드리지 않아요.", "목록에서 빼기")))) {
+      if (gone.length && (!massive || (!quiet && await confirmDialog(`폴더에 없는 그림 ${gone.length.toLocaleString("ko-KR")}장`, "보관함에는 있는데 연결한 폴더에서 파일을 찾을 수 없어요 (지웠거나, 이름이 바뀌었거나, 옮겼어요). 목록에서 뺄까요? 파일은 건드리지 않아요.", "목록에서 빼기")))) {
         await drop();
         dropped = gone.length;
       }
@@ -5379,13 +5362,6 @@
       }
     });
 
-    void chrome.storage.local.get("regenProtect").then((v) => { regenProtect = v.regenProtect === true; renderBanner(); }).catch(() => {});
-    chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === "local" && changes.regenProtect) {
-        regenProtect = changes.regenProtect.newValue === true;
-        renderBanner();
-      }
-    });
     const q = new URLSearchParams(location.hash.slice(1)).get("q");
     if (q) {
       state.query = q;
@@ -5420,10 +5396,7 @@
     // same picture listed twice: cleared once the list and 셀렉 are both in
     void Promise.all([parts.entries, parts.cull]).then(async () => {
       if (!bootOk("entries") || !cullLoaded) return;
-      let adopted = false;
-      for (const e of state.entries) if (adoptRegenLabel(e)) adopted = true;
-      if (adopted) saveCull();
-      if (await dropDuplicateEntries() || adopted) rerender();
+      if (await dropDuplicateEntries()) rerender();
     });
     // the linked folder is checked against the list once both are in
     void parts.root.then(renderFolderBox);

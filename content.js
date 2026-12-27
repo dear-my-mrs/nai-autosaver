@@ -1005,10 +1005,6 @@
       }
       return;
     }
-    if (data.type === "dry") {
-      onRegenDry(data);
-      return;
-    }
     if (data.type === "settings-failed") {
       logEvent("warn", "대기열 스텝·가이던스를 요청에 넣지 못함 → 화면 설정으로 생성", data.message);
       return;
@@ -1038,7 +1034,6 @@
 
   // --- the run ----------------------------------------------------------------
   const i2iRun = {
-    kind: "i2i", // "i2i" | "regen" (보관함 기록 재생성 uses the same run)
     active: false,
     token: 0,
     position: 0, // 1-based number of the source picture being worked on
@@ -1393,7 +1388,7 @@
   }, 60 * 1000);
 
   function i2iRunLabel() {
-    return i2iRun.kind === "regen" ? "기록 재생성" : "폴더 i2i";
+    return "폴더 i2i";
   }
 
   function onI2IApplied(data) {
@@ -1401,10 +1396,6 @@
     i2iRun.applied += 1;
     i2iRun.lastInfo = data.info || null;
     const info = data.info || {};
-    if (info.replay) {
-      logEvent("info", `재생성 요청: ${i2iRun.current?.name || ""} · ${info.model} · ${info.width}x${info.height} · ${info.steps}스텝 · 가이던스 ${info.scale} · ${info.sampler} · 시드 ${info.seed} · 캐릭터 ${info.characters}명${info.references ? ` · 레퍼런스 ${info.references}장` : ""}${info.droppedParts?.length ? ` · 뺀 부분 ${info.droppedParts.join(",")}` : ""}`);
-      return;
-    }
     logEvent("info", `i2i 요청: ${i2iRun.current?.name || ""} · ${info.model} · ${info.width}x${info.height} · 강도 ${info.strength} · 노이즈 ${info.noise} · ${info.steps}스텝 · 가이던스 ${info.scale} · ${info.sampler} · 시드 ${info.seed} · 캐릭터 ${info.characters}명${info.references ? ` · 레퍼런스 ${info.references}장` : ""}`);
     if (info.droppedCharacters) {
       setStatus(`「${i2iRun.current?.name || ""}」 캐릭터가 많아서 앞의 ${info.characters}명만 넣었어요. (${info.droppedCharacters}명 뺌)`, "warn");
@@ -1499,7 +1490,7 @@
 
   async function startI2IRun() {
     if (i2iRun.active) {
-      if (i2iRun.kind !== "regen") await stopI2IRun();
+      await stopI2IRun();
       return;
     }
     if (autoRun.active || queueRun.active) {
@@ -1552,7 +1543,6 @@
       if (i2iRun.active) void i2iHookCall("guard", { on: true });
     }, 60 * 1000);
 
-    i2iRun.kind = "i2i";
     i2iRun.active = true;
     i2iRun.token += 1;
     const runToken = i2iRun.token;
@@ -1925,795 +1915,10 @@
     renderI2IList();
   }
 
-  // ---------------------------------------------------------------------------
-  // 기록 재생성: make pictures again from the 보관함's records (the files are
-  // gone, the records still hold prompt · seed · settings · 셀렉 label).
-  // Each record goes out as NovelAI's own request with every recorded value
-  // put in (i2i-hook.js "replay" mode); a record missing any of them is not
-  // made (no value is guessed) and is listed with what it lacks.
-  // ---------------------------------------------------------------------------
-  const REGEN_SETTINGS_KEY = "regenSettings";
-  const REGEN_LABELS = [["pick", "채택"], ["hold", "B컷"], ["reject", "탈락"], ["none", "미분류"]];
-  const REGEN_LABEL_NAME = Object.fromEntries(REGEN_LABELS);
-  const REGEN_LIST_LIMIT = 300;
-  const REGEN_DEFAULTS = {
-    labels: ["pick"],
-    chars: [],
-    layout: "cull", // cull: 저장폴더/_셀렉/<라벨>/<캐릭터> · char: 저장폴더/<캐릭터>/<라벨> · original: 기록의 원래 경로
-    folder: "NovelAI",
-    variety: "off",
-    skipDone: true,
-    modelMap: {}, // 기록의 모델 이름(Source) → NovelAI 모델 id
-    useAutoReferences: false,
-    keepScreenRefs: false,
-    references: [],
-  };
-  const REGEN_MODELS = [
-    ["", "(못 정함 · 건너뜀)"],
-    ["nai-diffusion-4-5-full", "V4.5 Full"],
-    ["nai-diffusion-4-5-curated", "V4.5 Curated"],
-    ["nai-diffusion-5-full", "V5 Full (High)"],
-    ["nai-diffusion-5-full-medium", "V5 Full (Medium)"],
-    ["nai-diffusion-5-curated", "V5 Curated"],
-    ["nai-diffusion-4-full", "V4 Full"],
-    ["nai-diffusion-4-curated-preview", "V4 Curated"],
-    ["nai-diffusion-3", "V3"],
-  ];
-  // Never kept in a 보관함 record (NovelAI does not write them into the
-  // picture in a form the 보관함 keeps), so a picture that used them comes out different.
-  const REGEN_NEVER_RECORDED = "바이브 트랜스퍼 · 캐릭터 레퍼런스(이미지·강도), Variety+";
-  let regenSettings = { ...REGEN_DEFAULTS };
-  const regenState = { summary: null, items: [], done: {}, loading: false, results: new Map(), thumbs: new Map(), costConfirmAt: 0, limit: 0, dry: null };
-
-  function normalizeRegenSettings(value) {
-    const v = value && typeof value === "object" ? value : {};
-    const labels = Array.isArray(v.labels) ? v.labels.filter((l) => REGEN_LABEL_NAME[l]) : REGEN_DEFAULTS.labels;
-    return {
-      labels: labels.length ? labels : ["pick"],
-      chars: Array.isArray(v.chars) ? v.chars.map(String).slice(0, 200) : [],
-      layout: ["cull", "char", "original"].includes(v.layout) ? v.layout : "cull",
-      folder: normalizeFolderInput(String(v.folder || "").trim()) || "NovelAI",
-      variety: v.variety === "screen" ? "screen" : "off",
-      skipDone: v.skipDone !== false,
-      modelMap: v.modelMap && typeof v.modelMap === "object" ? v.modelMap : {},
-      useAutoReferences: Boolean(v.useAutoReferences),
-      keepScreenRefs: Boolean(v.keepScreenRefs),
-      references: Store.normalizeReferences(v.references),
-    };
-  }
-  async function saveRegenSettings() {
-    await storageSet("local", { [REGEN_SETTINGS_KEY]: regenSettings });
-  }
-
-  function regenSend(action, extra = {}) {
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage({ action, ...extra }, (response) => {
-        const lastError = chrome.runtime.lastError;
-        resolve(lastError ? { ok: false, error: lastError.message } : response || { ok: false, error: "대답이 없어요." });
-      });
-    });
-  }
-
-  // Which NovelAI model made the record (its Source line, e.g.
-  // "NovelAI Diffusion V4.5 4BDE2A90"). Set per Source in the pane; otherwise
-  // guessed from the version in the name. The first picture made checks the
-  // guess: its own Source must equal the record's.
-  function regenModelFor(item) {
-    const m = item.meta || {};
-    const source = String(m.model || "");
-    if (!source) return "";
-    const mapped = regenSettings.modelMap[source];
-    if (mapped != null && mapped !== "auto") return mapped;
-    const curated = /curated/i.test(source);
-    if (/V5/i.test(source)) {
-      if (curated) return "nai-diffusion-5-curated";
-      // Medium runs NovelAI's fixed 14 steps · Euler Ancestral · rescale 0
-      return m.steps === 14 && m.sampler === "k_euler_ancestral" && !m.cfgRescale ? "nai-diffusion-5-full-medium" : "nai-diffusion-5-full";
-    }
-    if (/V4\.5/i.test(source)) return curated ? "nai-diffusion-4-5-curated" : "nai-diffusion-4-5-full";
-    if (/V4/i.test(source)) return curated ? "nai-diffusion-4-curated-preview" : "nai-diffusion-4-full";
-    if (/V3/i.test(source)) return "nai-diffusion-3";
-    return "";
-  }
-  function regenModelLabel(id) {
-    return (REGEN_MODELS.find(([key]) => key === id) || [id, id])[1];
-  }
-
-  // What the record lacks for an exact remake.
-  function regenMissing(item) {
-    const m = item.meta || {};
-    if (!m.found) return ["NovelAI 정보 전체"];
-    const miss = [];
-    if (m.seed == null) miss.push("시드");
-    if (!m.model) miss.push("모델");
-    else if (!regenModelFor(item)) miss.push(`모델 이름 해석 (${m.model})`);
-    if (m.steps == null) miss.push("스텝");
-    if (m.scale == null) miss.push("가이던스(CFG)");
-    if (m.cfgRescale == null) miss.push("CFG 리스케일");
-    if (!m.sampler) miss.push("샘플러");
-    if (!m.noiseSchedule) miss.push("노이즈 스케줄");
-    if (m.width == null || m.height == null) miss.push("해상도");
-    if ((m.characters || []).length && m.useCoords == null) miss.push("캐릭터 위치 사용 여부");
-    return miss;
-  }
-  // Made from a picture (image to image / inpaint): the seed alone does not make it again.
-  function regenFromPicture(item) {
-    const m = item.meta || {};
-    return /img2img|infill|inpaint/i.test(String(m.requestType || "")) || m.strength != null || m.noise != null;
-  }
-  function regenFree(item) {
-    const m = item.meta || {};
-    return (m.width || 0) * (m.height || 0) <= I2I_FREE_PIXELS && (m.steps == null || m.steps <= I2I_FREE_STEPS);
-  }
-
-  function regenSavePlace(item) {
-    const label = REGEN_LABEL_NAME[item.label || "none"];
-    const char = Store.sanitizeFileName(item.char || "") || "캐릭터 없음";
-    const base = regenSettings.folder || "NovelAI";
-    let folder;
-    if (regenSettings.layout === "original") folder = String(item.path || "").split("/").slice(0, -1).join("/") || base;
-    else if (regenSettings.layout === "char") folder = `${base}/${char}/${label}`;
-    else folder = `${base}/_셀렉/${label}/${char}`;
-    return { folder, name: item.name, format: item.format === "png" ? "png" : "webp" };
-  }
-
-  function regenTodo({ limit = 0 } = {}) {
-    const list = regenState.items.filter((item) => !(regenSettings.skipDone && regenState.done[item.id]));
-    return limit ? list.slice(0, limit) : list;
-  }
-
-  async function loadRegenSummary() {
-    const res = await regenSend("regenSummary");
-    if (!res.ok) {
-      setStatus(`보관함 기록을 읽지 못했어요: ${res.error}`, "warn");
-      return;
-    }
-    regenState.summary = res;
-    renderRegenFilters();
-  }
-
-  async function loadRegenList() {
-    if (i2iRun.active && i2iRun.kind === "regen") return;
-    regenState.loading = true;
-    renderRegenList();
-    // keep the 보관함 from dropping records of missing files while this is used
-    await storageSet("local", { regenProtect: true });
-    const res = await regenSend("regenQuery", { labels: regenSettings.labels, chars: regenSettings.chars });
-    regenState.loading = false;
-    if (!res.ok) {
-      setStatus(`보관함 기록을 읽지 못했어요: ${res.error}`, "warn");
-      renderRegenList();
-      return;
-    }
-    regenState.items = res.items || [];
-    regenState.done = res.done || {};
-    renderRegenList();
-    renderRegenControls();
-    if (!regenState.summary) void loadRegenSummary();
-  }
-
-  async function regenThumb(id) {
-    if (regenState.thumbs.has(id)) return regenState.thumbs.get(id);
-    const res = await regenSend("regenThumb", { id });
-    const url = res.ok ? res.url : "";
-    regenState.thumbs.set(id, url);
-    return url;
-  }
-
-  function renderRegenFilters() {
-    const root = ui.regenPane;
-    if (!root) return;
-    for (const box of root.querySelectorAll("[data-regen-label]")) box.checked = regenSettings.labels.includes(box.dataset.regenLabel);
-    const host = ui.regenChars;
-    const sum = regenState.summary;
-    if (host) {
-      if (!sum) {
-        host.innerHTML = `<span class="ias-form-note">불러오는 중…</span>`;
-      } else {
-        const rows = Object.entries(sum.chars).sort((a, b) => (b[1].pick + b[1].hold) - (a[1].pick + a[1].hold) || a[0].localeCompare(b[0], "ko"));
-        const shown = rows.filter(([, c]) => regenSettings.labels.some((l) => c[l]));
-        host.innerHTML = shown.length ? shown.map(([name, c]) => {
-          const n = regenSettings.labels.reduce((t, l) => t + (c[l] || 0), 0);
-          const on = regenSettings.chars.includes(name);
-          return `<button type="button" class="ias-chip" data-regen-char="${escapeHtml(name)}" aria-pressed="${on}">${escapeHtml(name)}<small>${n.toLocaleString("ko-KR")}</small></button>`;
-        }).join("") : `<span class="ias-form-note">고른 라벨에 맞는 기록이 없어요.</span>`;
-      }
-    }
-    if (ui.regenCharNote) {
-      ui.regenCharNote.textContent = regenSettings.chars.length ? `${regenSettings.chars.join(" · ")}` : "전부 (누르면 그 캐릭터만)";
-    }
-    // 모델: one row per model name found in the records
-    if (ui.regenModels && sum) {
-      const models = Object.entries(sum.models).sort((a, b) => b[1] - a[1]);
-      ui.regenModels.innerHTML = models.map(([source, n]) => {
-        const mapped = regenSettings.modelMap[source];
-        const guess = regenModelFor({ meta: { model: source } });
-        const options = [`<option value="auto">자동 · ${escapeHtml(regenModelLabel(guess) || "못 정함")}</option>`]
-          .concat(REGEN_MODELS.filter(([id]) => id).map(([id, label]) => `<option value="${id}">${escapeHtml(label)}</option>`)).join("");
-        return `<div class="ias-form-row"><span class="ias-regen-src">${escapeHtml(source)}<small>${n.toLocaleString("ko-KR")}장</small></span><select class="ias-input" data-regen-model="${escapeHtml(source)}">${options}</select></div>`;
-      }).join("");
-      for (const select of ui.regenModels.querySelectorAll("select")) select.value = regenSettings.modelMap[select.dataset.regenModel] || "auto";
-    }
-    for (const input of root.querySelectorAll("[data-regen]")) {
-      const key = input.dataset.regen;
-      if (input.type === "checkbox") input.checked = Boolean(regenSettings[key]);
-      else if (panelShadow?.activeElement !== input) input.value = String(regenSettings[key] ?? "");
-    }
-    if (ui.regenSaveLine) {
-      const sample = regenState.items[0] || { name: "원래 이름", char: "소란", label: "pick", path: "NovelAI/2026-12-01/소란/원래 이름.webp", format: "webp" };
-      const place = regenSavePlace(sample);
-      ui.regenSaveLine.textContent = `다운로드/${place.folder}/${place.name}.${place.format} · 같은 이름이 있으면 덮어쓰지 않고 「${place.name} [2]」`;
-    }
-    renderRegenRefBar();
-  }
-
-  function renderRegenRefBar() {
-    if (!ui.regenRefList) return;
-    regenSettings.references = Store.normalizeReferences(regenSettings.references);
-    if (ui.regenUseAutoRef) ui.regenUseAutoRef.checked = Boolean(regenSettings.useAutoReferences);
-    if (ui.regenKeepScreenRef) ui.regenKeepScreenRef.checked = Boolean(regenSettings.keepScreenRefs);
-    renderRefListUI(ui.regenRefList, regenSettings.references, () => {
-      void saveRegenSettings();
-    }, {
-      clearBtn: ui.regenRefClear,
-      disabled: i2iRun.active,
-      inheritedText: regenSettings.useAutoReferences ? autoSharedRefNote(true) : (regenSettings.keepScreenRefs ? "NovelAI 화면에 올려 둔 레퍼런스 이미지를 그대로 유지해 재생성해요." : ""),
-      emptyText: "지정된 레퍼런스가 없어요. (넣으면 기록의 고정 시드·태그 위에 이 레퍼런스를 덧입혀 재생성해요)",
-    });
-  }
-
-  function regenItemSub(item) {
-    const m = item.meta || {};
-    const parts = [item.char || "캐릭터 없음", REGEN_LABEL_NAME[item.label || "none"]];
-    if (m.found) {
-      parts.push(regenModelLabel(regenModelFor(item)) || m.model || "모델?");
-      if (m.seed != null) parts.push(`시드 ${m.seed}`);
-      if (m.steps != null) parts.push(`${m.steps}스텝`);
-      if (m.scale != null) parts.push(`CFG ${m.scale}`);
-      if (m.width) parts.push(`${m.width}×${m.height}`);
-      if ((m.characters || []).length) parts.push(`캐릭터 ${m.characters.length}명`);
-    }
-    return parts.join(" · ");
-  }
-
-  function renderRegenList() {
-    const list = ui.regenList;
-    if (!list) return;
-    const items = regenState.items;
-    const missingCount = items.filter((i) => regenMissing(i).length).length;
-    const fromPic = items.filter(regenFromPicture).length;
-    const paid = items.filter((i) => !regenMissing(i).length && !regenFree(i)).length;
-    const done = items.filter((i) => regenState.done[i.id]).length;
-    if (ui.regenCount) {
-      ui.regenCount.textContent = regenState.loading ? "읽는 중…" : items.length ? `${items.length.toLocaleString("ko-KR")}장${done ? ` · 한 것 ${done}` : ""}` : "";
-    }
-    if (ui.regenWarn) {
-      const notes = [];
-      if (missingCount) notes.push(`<b>${missingCount}장은 기록에 빠진 값이 있어서 만들지 않아요</b> (줄마다 빠진 값을 적어 뒀어요)`);
-      if (fromPic) notes.push(`<b>${fromPic}장은 i2i · 인페인트로 만든 그림</b>이라 원본 그림 없이 시드만으로는 똑같이 안 나와요 (「i2i」 표시)`);
-      if (paid) notes.push(`${paid}장은 크기나 스텝 때문에 Anlas가 들 수 있어요`);
-      notes.push(`보관함이 원래 저장하지 않는 값: ${REGEN_NEVER_RECORDED}. 이런 걸 쓴 그림은 다르게 나와요. 재생성 요청에는 넣지 않아요.`);
-      ui.regenWarn.innerHTML = items.length ? notes.map((n) => `<p class="ias-form-note">${n}</p>`).join("") : "";
-    }
-    if (ui.regenClearDone) ui.regenClearDone.hidden = !done;
-    if (regenState.loading) {
-      list.innerHTML = `<p class="ias-form-note ias-i2i-empty">보관함 기록을 읽는 중이에요…</p>`;
-      return;
-    }
-    if (!items.length) {
-      list.innerHTML = `<p class="ias-form-note ias-i2i-empty">위에서 라벨 · 캐릭터를 고르고 「목록 불러오기」를 누르면 보관함 기록이 여기 나와요. 기록에 든 프롬프트 · 네거티브 · 캐릭터(위치 포함) · 시드 · 모델 · 해상도 · 스텝 · CFG · 샘플러 · 노이즈 스케줄을 그대로 넣어서 다시 만들어요.</p>`;
-      return;
-    }
-    const rows = items.slice(0, REGEN_LIST_LIMIT).map((item) => {
-      const missing = regenMissing(item);
-      const result = regenState.results.get(item.id);
-      let state = "todo";
-      if (missing.length) state = "error";
-      else if (i2iRun.active && i2iRun.kind === "regen" && i2iRun.current?.id === item.id) state = "now";
-      else if (result?.error) state = "error";
-      else if (regenState.done[item.id] || result?.path) state = "done";
-      const flags = [];
-      if (regenFromPicture(item)) flags.push(`<span class="ias-regen-flag" data-kind="i2i">i2i</span>`);
-      if (!missing.length && !regenFree(item)) flags.push(`<span class="ias-regen-flag">Anlas</span>`);
-      const sub = missing.length ? `빠진 값: ${missing.join(", ")}` : result?.error ? result.error : regenItemSub(item);
-      const verdict = result?.verdict ? `<span class="ias-regen-verdict" data-v="${result.verdict.key}">${escapeHtml(result.verdict.text)}</span>` : "";
-      const saved = result?.path || regenState.done[item.id]?.path;
-      const mark = { done: "✓", now: "…", error: "!", todo: "" }[state];
-      return `<div class="ias-regen-row" data-state="${state}" data-id="${escapeHtml(item.id)}" title="${escapeHtml(`${item.path}${saved ? `\n→ 다운로드/${saved}` : ""}`)}">
-        <span class="ias-regen-thumbs"><img class="ias-regen-img" data-thumb="${escapeHtml(item.id)}" alt="보관함 미리보기"><img class="ias-regen-img" data-new="${escapeHtml(item.id)}" alt="다시 만든 그림" ${result?.newUrl ? "" : "hidden"}></span>
-        <span class="ias-regen-text"><span class="ias-i2i-name">${flags.join("")}${escapeHtml(item.name)}</span><span class="ias-i2i-sub">${escapeHtml(sub)}</span>${verdict}${saved ? `<span class="ias-i2i-sub">→ ${escapeHtml(saved)}</span>` : ""}</span>
-        <span class="ias-i2i-mark">${mark}</span>
-      </div>`;
-    });
-    if (items.length > REGEN_LIST_LIMIT) rows.push(`<p class="ias-form-note ias-i2i-empty">외 ${(items.length - REGEN_LIST_LIMIT).toLocaleString("ko-KR")}장 (목록에는 앞의 ${REGEN_LIST_LIMIT}장만 보여요. 생성은 전부 해요)</p>`);
-    list.innerHTML = rows.join("");
-    void fillRegenThumbs();
-    list.querySelector('.ias-regen-row[data-state="now"]')?.scrollIntoView({ block: "nearest" });
-  }
-
-  async function fillRegenThumbs() {
-    const imgs = Array.from(ui.regenList?.querySelectorAll("img[data-thumb]") || []).slice(0, 80);
-    for (const img of imgs) {
-      const id = img.dataset.thumb;
-      const url = await regenThumb(id);
-      if (url && img.isConnected) img.src = url;
-    }
-    for (const img of ui.regenList?.querySelectorAll("img[data-new]") || []) {
-      const result = regenState.results.get(img.dataset.new);
-      if (result?.newUrl) img.src = result.newUrl;
-    }
-  }
-
-  // --- comparing a new picture with the 보관함 preview -----------------------
-  async function regenPixels(url, width = 64) {
-    const blob = await (await fetch(url)).blob();
-    const bitmap = await createImageBitmap(blob);
-    try {
-      const height = Math.max(1, Math.round((bitmap.height / bitmap.width) * width));
-      const canvas = new OffscreenCanvas(width, height);
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(bitmap, 0, 0, width, height);
-      return { data: ctx.getImageData(0, 0, width, height).data, width, height, ratio: bitmap.width / bitmap.height };
-    } finally {
-      bitmap.close?.();
-    }
-  }
-  // Mean difference per colour value (0–255) between the two at 64 px wide.
-  async function regenCompare(origUrl, newUrl) {
-    if (!origUrl || !newUrl) return null;
-    const [a, b] = await Promise.all([regenPixels(origUrl), regenPixels(newUrl)]);
-    if (Math.abs(a.ratio - b.ratio) > 0.02 || a.height !== b.height) return { diff: 255, key: "diff", text: "모양이 달라요" };
-    let sum = 0;
-    let n = 0;
-    for (let i = 0; i < a.data.length; i += 4) {
-      sum += Math.abs(a.data[i] - b.data[i]) + Math.abs(a.data[i + 1] - b.data[i + 1]) + Math.abs(a.data[i + 2] - b.data[i + 2]);
-      n += 3;
-    }
-    const diff = Math.round((sum / n) * 10) / 10;
-    if (diff <= 3) return { diff, key: "same", text: `미리보기와 같음 (차이 ${diff})` };
-    if (diff <= 8) return { diff, key: "close", text: `거의 같음 (차이 ${diff})` };
-    return { diff, key: "diff", text: `다름 (차이 ${diff})` };
-  }
-
-  function dataUrlBytes(dataUrl) {
-    const base64 = String(dataUrl).split(",")[1] || "";
-    const bin = atob(base64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-
-  // Called by the save step with the new picture: check it, save it under the record's name.
-  async function regenStorePicture(job, dataUrl) {
-    const item = job.item;
-    const result = { at: Date.now() };
-    regenState.results.set(item.id, result);
-    try {
-      // the picture's own NovelAI data must say the same model and seed as the record
-      let made = null;
-      try {
-        made = await NAIMeta.readFast(dataUrlBytes(dataUrl));
-      } catch (error) {
-        void error;
-      }
-      result.madeModel = made?.model || "";
-      result.madeSeed = made?.seed ?? null;
-      const want = item.meta || {};
-      const notes = [];
-      if (made?.found) {
-        if (want.model && made.model && made.model !== want.model) notes.push(`모델이 달라요: 기록 ${want.model} · 새 그림 ${made.model}`);
-        if (want.seed != null && made.seed != null && Number(made.seed) !== Number(want.seed)) notes.push(`시드가 달라요: 기록 ${want.seed} · 새 그림 ${made.seed}`);
-        if (want.prompt && made.prompt !== want.prompt) notes.push("베이스 프롬프트가 기록과 달라요");
-        if (want.negative != null && made.negative !== want.negative) notes.push("네거티브가 기록과 달라요");
-      }
-      result.mismatch = notes;
-      const thumb = await regenThumb(item.id);
-      result.newUrl = await shrinkForList(dataUrl);
-      result.verdict = await regenCompare(thumb, dataUrl).catch(() => null);
-      const res = await regenSend("regenSave", { id: item.id, dataUrl, folder: job.folder, name: job.name, format: job.format, diff: result.verdict?.diff ?? null });
-      if (!res.ok) throw new Error(res.error || "저장하지 못했어요.");
-      result.path = res.path;
-      regenState.done[item.id] = { at: Date.now(), path: res.path, renamed: res.renamed, diff: result.verdict?.diff ?? null };
-      logEvent(notes.length ? "warn" : "info", `재생성 저장: ${res.path}${res.renamed ? " (같은 이름이 있어서 [n] 붙임)" : ""} · ${result.verdict?.text || "비교 못 함"}${notes.length ? ` · ${notes.join(" · ")}` : ""}`);
-    } catch (error) {
-      result.error = `저장 실패: ${error?.message || error}`;
-      logEvent("error", `재생성 저장 실패: ${item.name}`, String(error?.message || error));
-    }
-    renderRegenList();
-    return result;
-  }
-
-  async function shrinkForList(dataUrl, box = 160) {
-    try {
-      const bitmap = await createImageBitmap(await (await fetch(dataUrl)).blob());
-      const k = Math.min(1, box / Math.max(bitmap.width, bitmap.height));
-      const canvas = new OffscreenCanvas(Math.round(bitmap.width * k), Math.round(bitmap.height * k));
-      canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      bitmap.close?.();
-      const blob = await canvas.convertToBlob({ type: "image/webp", quality: 0.85 });
-      return await blobToDataUrl(blob);
-    } catch (error) {
-      return "";
-    }
-  }
-
-  function regenSpec(item, { dryRun = false } = {}) {
-    const m = item.meta || {};
-    return {
-      mode: "replay",
-      dryRun,
-      model: regenModelFor(item),
-      record: {
-        prompt: m.prompt || "",
-        negative: m.negative || "",
-        characters: (m.characters || []).map((c) => ({ prompt: c.prompt || "", negative: c.negative || "", center: c.center || null })),
-        useCoords: m.useCoords,
-        useOrder: m.useOrder,
-        legacyUc: m.legacyUc,
-        seed: m.seed,
-        steps: m.steps,
-        scale: m.scale,
-        cfgRescale: m.cfgRescale,
-        sampler: m.sampler,
-        noiseSchedule: m.noiseSchedule,
-        width: m.width,
-        height: m.height,
-      },
-      options: { variety: regenSettings.variety, keepScreenRefs: Boolean(regenSettings.keepScreenRefs) },
-    };
-  }
-
-  // --- 요청 미리보기: what one record would send, nothing sent ----------------
-  let regenDryWaiter = null;
-  function onRegenDry(data) {
-    regenState.dry = data;
-    if (regenDryWaiter) {
-      const done = regenDryWaiter;
-      regenDryWaiter = null;
-      done(data);
-    }
-  }
-  async function previewRegenRequest() {
-    if (autoRun.active || queueRun.active || i2iRun.active) {
-      setStatus("생성이 도는 중에는 미리보기를 못 해요.", "warn");
-      return;
-    }
-    const item = regenTodo().find((i) => !regenMissing(i).length);
-    if (!item) {
-      setStatus("미리볼 기록이 없어요. 먼저 목록을 불러와 주세요.", "warn");
-      return;
-    }
-    const pong = await i2iHookCall("ping", {}, 1500);
-    if (!pong) {
-      setStatus("NovelAI 페이지를 한 번 새로고침해 주세요.", "warn");
-      return;
-    }
-    const model = regenModelFor(item);
-    const switched = await setScreenModel(model);
-    if (!switched.ok) {
-      setStatus(switched.error, "warn");
-      return;
-    }
-    const effPreviewRefs = resolveEffectiveRefs(regenSettings.references, regenSettings.useAutoReferences);
-    const { prepared: previewRefs } = await prepareRefsForHook(effPreviewRefs);
-    const armed = await i2iHookCall("arm", { spec: regenSpec(item, { dryRun: true }), refs: previewRefs }, 4000);
-    if (!armed) {
-      setStatus("NovelAI 페이지와 연결이 안 돼요. 새로고침해 주세요.", "warn");
-      return;
-    }
-    const got = new Promise((resolve) => {
-      regenDryWaiter = resolve;
-      setTimeout(() => {
-        if (regenDryWaiter === resolve) {
-          regenDryWaiter = null;
-          resolve(null);
-        }
-      }, 8000);
-    });
-    findGenerateButton()?.click();
-    const data = await got;
-    await i2iHookCall("disarm");
-    await i2iHookCall("guard", { on: false });
-    if (!data) {
-      setStatus("요청을 잡지 못했어요. NovelAI 생성 버튼이 눌리지 않았을 수 있어요.", "warn");
-      return;
-    }
-    logEvent("info", `요청 미리보기 (보내지 않음): ${item.name}`, JSON.stringify({ request: data.request, screen: data.template, droppedParts: data.droppedParts }));
-    if (ui.regenDry) {
-      ui.regenDry.hidden = false;
-      ui.regenDry.textContent = `「${item.name}」 보낼 요청 (보내지 않았어요)\n${JSON.stringify(data.request, null, 2)}`;
-    }
-    setStatus(`「${item.name}」 요청을 만들어 보기만 했어요. 아래에 보낼 내용이 나와요.`, "ok");
-  }
-
-  // --- the run (shares the 폴더 i2i run: stop button, guard, ETA) -------------
-  function runRegenItem(item, place, runToken) {
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        i2iRun.resolveItem = null;
-        resolve(result);
-      };
-      i2iRun.resolveItem = finish;
-      (async () => {
-        const exact = { id: item.id, item, folder: place.folder, name: place.name, format: place.format, promise: null };
-        const startResult = await startAutoGenerate({
-          exact,
-          shouldContinue: () => i2iRun.active && runToken === i2iRun.token,
-          target: 1,
-          saveName: item.name,
-        });
-        if (startResult.cancelled) return finish({ cancelled: true });
-        if (!startResult.ok && !startResult.delayed) return finish({ ok: false, error: startResult.error });
-        if (!i2iRun.active || runToken !== i2iRun.token) return finish({ cancelled: true });
-        autoRun.onComplete = async () => {
-          const stored = exact.promise ? await exact.promise : null;
-          finish({ ok: true, stored });
-        };
-      })().catch((error) => {
-        autoRun.onComplete = null;
-        finish({ ok: false, error: String(error?.message || error) });
-      });
-    });
-  }
-
-  async function startRegenRun({ limit = 0 } = {}) {
-    if (i2iRun.active) {
-      if (i2iRun.kind === "regen") await stopI2IRun();
-      else setStatus("폴더 i2i가 도는 중이에요. 멈춘 뒤 시작해 주세요.", "warn");
-      return;
-    }
-    if (autoRun.active || queueRun.active) {
-      setStatus("다른 생성이 돌고 있어요. 멈춘 뒤 시작해 주세요.", "warn");
-      return;
-    }
-    if (!regenState.items.length) {
-      setStatus("먼저 「목록 불러오기」로 기록을 불러와 주세요.", "warn");
-      return;
-    }
-    const todo = regenTodo().filter((i) => !regenMissing(i).length);
-    const picked = limit ? todo.slice(0, limit) : todo;
-    if (!picked.length) {
-      setStatus(regenTodo().length ? "빠진 값이 없는 기록이 없어서 만들 게 없어요." : "고른 기록은 다 다시 만들었어요. 다시 하려면 「한 기록 지우기」를 눌러 주세요.", "ok");
-      return;
-    }
-    const effRegenRefs = resolveEffectiveRefs(regenSettings.references, regenSettings.useAutoReferences);
-    const hasRegenRefs = effRegenRefs.length > 0 || Boolean(regenSettings.keepScreenRefs);
-    const paid = picked.filter((i) => !regenFree(i)).length;
-    if (paid && !allowPaidGeneration && !hasRegenRefs && Date.now() - regenState.costConfirmAt > 15000) {
-      regenState.costConfirmAt = Date.now();
-      setStatus(`${paid}장은 크기(1024×1024 넘음)나 스텝(28 넘음) 때문에 Anlas가 들 수 있어요. 그래도 하려면 15초 안에 한 번 더 눌러 주세요.`, "warn");
-      return;
-    }
-    activeRunHasRefs = hasRegenRefs;
-    if (!(await runSafetyChecks({ alertUser: true }))) {
-      activeRunHasRefs = false;
-      return;
-    }
-    const pong = await i2iHookCall("ping", {}, 1500);
-    if (!pong) {
-      setStatus("NovelAI 페이지를 한 번 새로고침해 주세요. (확장 프로그램을 업데이트한 뒤 처음이면 필요해요)", "warn");
-      return;
-    }
-    await storageSet("local", { regenProtect: true });
-    await i2iHookCall("guard", { on: true });
-    const guardTimer = setInterval(() => {
-      if (i2iRun.active) void i2iHookCall("guard", { on: true });
-    }, 60 * 1000);
-
-    i2iRun.kind = "regen";
-    i2iRun.active = true;
-    i2iRun.token += 1;
-    const runToken = i2iRun.token;
-    i2iRun.total = picked.length;
-    i2iRun.position = 0;
-    i2iRun.perImage = 1;
-    i2iRun.made = 0;
-    syncBackgroundKeepAlive();
-    resetEtaTracker();
-    resetRestClock();
-    setActiveTab("regen");
-    renderControls();
-    renderRegenList();
-    logEvent("info", `기록 재생성 시작 · ${picked.length}장 · ${regenSettings.labels.map((l) => REGEN_LABEL_NAME[l]).join("/")} · ${regenSettings.chars.join("/") || "캐릭터 전부"}`);
-    await playSound("start.mp3");
-
-    let error = "";
-    let interrupted = false;
-    let screenModel = "";
-    let mismatches = 0;
-    for (const item of picked) {
-      if (!i2iRun.active || runToken !== i2iRun.token) {
-        interrupted = true;
-        break;
-      }
-      i2iRun.position += 1;
-      i2iRun.current = item;
-      i2iRun.applied = 0;
-      renderRegenList();
-      renderControls();
-      noteProgress(`기록 재생성 ${i2iRun.position}/${i2iRun.total} · ${item.name}`);
-      const model = regenModelFor(item);
-      if (model !== screenModel) {
-        const switched = await setScreenModel(model);
-        if (!switched.ok) {
-          error = `${switched.error} NovelAI 화면에서 직접 바꾼 뒤 다시 시작해 주세요.`;
-          break;
-        }
-        screenModel = model;
-      }
-      const { prepared: preparedRegenRefs } = await prepareRefsForHook(effRegenRefs);
-      if (preparedRegenRefs.length) activeRunHasRefs = true;
-      const armed = await i2iHookCall("arm", { spec: regenSpec(item), refs: preparedRegenRefs }, 5000);
-      if (!armed) {
-        error = "NovelAI 페이지와 연결이 끊겼어요. 페이지를 새로고침한 뒤 다시 시작해 주세요.";
-        break;
-      }
-      const place = regenSavePlace(item);
-      const result = await runRegenItem(item, place, runToken);
-      await i2iHookCall("disarm");
-      if (result?.cancelled) {
-        interrupted = true;
-        break;
-      }
-      if (!result?.ok) {
-        error = result?.error || "원인이 보고되지 않은 오류";
-        break;
-      }
-      if (!i2iRun.applied) {
-        error = `「${item.name}」을(를) 기록대로 보내지 못했어요. 방금 그림은 화면 설정으로 만들어졌을 수 있어요.`;
-        break;
-      }
-      const stored = result.stored || regenState.results.get(item.id);
-      if (stored?.error) {
-        error = stored.error;
-        break;
-      }
-      i2iRun.made += 1;
-      if (stored?.mismatch?.length) {
-        mismatches += 1;
-        // the same model name every time means the model guess is wrong: stop before making more
-        if (stored.mismatch.some((n) => n.startsWith("모델"))) {
-          error = `「${item.name}」: ${stored.mismatch.join(" · ")}. 「모델」 칸에서 이 기록의 모델을 골라 주세요.`;
-          break;
-        }
-      }
-    }
-
-    clearInterval(guardTimer);
-    const made = i2iRun.made;
-    const finishedAll = !error && !interrupted;
-    i2iRun.active = false;
-    i2iRun.current = null;
-    i2iRun.resolveItem = null;
-    activeRunHasRefs = false;
-    allowPaidThisRun = false;
-    syncBackgroundKeepAlive();
-    await i2iHookCall("guard", { on: false });
-    if (autoRun.active) await finalizeStop({ playAudio: false, keepQueue: true, quiet: true });
-    renderControls();
-    renderRegenList();
-    const sameCount = picked.filter((i) => regenState.results.get(i.id)?.verdict?.key === "same").length;
-    logEvent(error ? "error" : "info", `기록 재생성 끝 · ${finishedAll ? "다 함" : error ? "오류로 멈춤" : "멈춤"} · ${made}장 · 미리보기와 같음 ${sameCount}장`, error || undefined);
-    if (finishedAll) {
-      await playSound("stop.mp3");
-      chrome.runtime.sendMessage({ action: "showCompletionNotification", count: made }, () => void chrome.runtime.lastError);
-      setStatus(`기록 재생성을 다 했어요. ${made}장 · 미리보기와 같음 ${sameCount}장${mismatches ? ` · 기록과 다른 값 ${mismatches}장 (로그 참고)` : ""}`, mismatches ? "warn" : "ok");
-    } else if (error) {
-      await playSound("stop.mp3");
-      setStatus(`기록 재생성 멈춤: ${error}`, "warn");
-    } else {
-      setStatus(`기록 재생성을 멈췄어요. (${made}장) 다시 누르면 남은 기록부터 해요.`, "warn");
-    }
-  }
-
-  function renderRegenControls() {
-    const regenRunning = i2iRun.active && i2iRun.kind === "regen";
-    const busy = autoRun.active || queueRun.active || (i2iRun.active && !regenRunning);
-    if (ui.regenRunButton) {
-      const label = ui.regenRunButton.querySelector("span");
-      if (label) label.textContent = regenRunning ? "멈추기" : "전부 시작";
-      ui.regenRunButton.dataset.active = regenRunning ? "true" : "false";
-      swapButtonIcon(ui.regenRunButton, regenRunning ? "stop" : "play_arrow");
-      ui.regenRunButton.disabled = !regenRunning && (busy || !regenState.items.length);
-    }
-    if (ui.regenTryButton) ui.regenTryButton.disabled = regenRunning || busy || !regenState.items.length;
-    if (ui.regenLoadButton) ui.regenLoadButton.disabled = regenRunning || regenState.loading;
-    if (ui.regenDryButton) ui.regenDryButton.disabled = regenRunning || busy || !regenState.items.length;
-  }
-
-  async function initRegenPane() {
-    const stored = await storageGet("local", [REGEN_SETTINGS_KEY]);
-    regenSettings = normalizeRegenSettings(stored[REGEN_SETTINGS_KEY]);
-    const root = ui.regenPane;
-    if (!root) return;
-    root.addEventListener("change", (event) => {
-      const target = event.target;
-      if (target.dataset.regenLabel) {
-        const set = new Set(regenSettings.labels);
-        if (target.checked) set.add(target.dataset.regenLabel);
-        else set.delete(target.dataset.regenLabel);
-        regenSettings.labels = REGEN_LABELS.map(([key]) => key).filter((key) => set.has(key));
-        if (!regenSettings.labels.length) regenSettings.labels = ["pick"];
-      } else if (target.dataset.regenModel) {
-        if (target.value === "auto") delete regenSettings.modelMap[target.dataset.regenModel];
-        else regenSettings.modelMap[target.dataset.regenModel] = target.value;
-        renderRegenList();
-      } else if (target.dataset.regen) {
-        const key = target.dataset.regen;
-        regenSettings[key] = target.type === "checkbox" ? target.checked : target.value;
-        regenSettings = normalizeRegenSettings(regenSettings);
-        if (key === "protect") return;
-        if (key === "skipDone") renderRegenList();
-      } else if (target.classList.contains("ias-regen-protect")) {
-        void storageSet("local", { regenProtect: target.checked });
-        setStatus(target.checked ? "보관함이 파일 없는 기록을 지우지 않아요." : "보관함 기록 지키기를 껐어요. 보관함에서 「목록에서 빼기」를 누르면 파일 없는 기록이 지워져요.", target.checked ? "ok" : "warn");
-        return;
-      }
-      void saveRegenSettings();
-      renderRegenFilters();
-    });
-    root.addEventListener("click", (event) => {
-      const chip = event.target.closest("[data-regen-char]");
-      if (chip) {
-        const name = chip.dataset.regenChar;
-        const set = new Set(regenSettings.chars);
-        if (set.has(name)) set.delete(name);
-        else set.add(name);
-        regenSettings.chars = [...set];
-        void saveRegenSettings();
-        renderRegenFilters();
-      }
-    });
-    ui.regenLoadButton?.addEventListener("click", () => void loadRegenList());
-    ui.regenRunButton?.addEventListener("click", () => void startRegenRun());
-    ui.regenTryButton?.addEventListener("click", () => void startRegenRun({ limit: 3 }));
-    ui.regenDryButton?.addEventListener("click", () => void previewRegenRequest());
-    ui.regenRefAdd?.addEventListener("click", async () => {
-      if (i2iRun.active) return;
-      const added = await pickReferenceFilesInto(regenSettings.references, 8);
-      if (added > 0) {
-        await saveRegenSettings();
-        renderRegenRefBar();
-        setStatus(`기록 재생성 레퍼런스 ${added}장을 넣었어요.`, "ok");
-      }
-    });
-    ui.regenRefCur?.addEventListener("click", async () => {
-      if (i2iRun.active) return;
-      const added = await addCurrentScreenImageAsRef(regenSettings.references, 8);
-      if (added > 0) {
-        await saveRegenSettings();
-        renderRegenRefBar();
-        setStatus("지금 화면 그림을 기록 재생성 레퍼런스로 넣었어요.", "ok");
-      }
-    });
-    ui.regenRefClear?.addEventListener("click", async () => {
-      if (i2iRun.active) return;
-      regenSettings.references = [];
-      await saveRegenSettings();
-      renderRegenRefBar();
-    });
-    ui.regenClearDone?.addEventListener("click", async () => {
-      if (i2iRun.active) return;
-      const ids = regenState.items.map((i) => i.id).filter((id) => regenState.done[id]);
-      await regenSend("regenForget", { ids });
-      for (const id of ids) delete regenState.done[id];
-      renderRegenList();
-      setStatus(`지금 목록의 한 기록 ${ids.length}장을 지웠어요. 다시 누르면 처음부터 해요. (저장한 파일은 그대로예요)`, "ok");
-    });
-    const protect = await storageGet("local", ["regenProtect"]);
-    if (ui.regenProtect) ui.regenProtect.checked = protect.regenProtect === true;
-    renderRegenFilters();
-    renderRegenList();
-    renderRegenControls();
-  }
-
   function renderI2IControls() {
     if (!ui.i2iRunButton) return;
     const label = ui.i2iRunButton.querySelector("span");
-    const mine = i2iRun.active && i2iRun.kind !== "regen";
+    const mine = i2iRun.active;
     if (label) label.textContent = mine ? "멈추기" : "i2i 시작";
     ui.i2iRunButton.dataset.active = mine ? "true" : "false";
     swapButtonIcon(ui.i2iRunButton, mine ? "stop" : "play_arrow");
@@ -2722,7 +1927,6 @@
     if (ui.i2iQueuePick) ui.i2iQueuePick.disabled = i2iRun.active;
     if (ui.i2iQueueAppend) ui.i2iQueueAppend.disabled = i2iRun.active;
     if (ui.i2iQueueClear) ui.i2iQueueClear.disabled = i2iRun.active;
-    renderRegenControls();
   }
 
 
@@ -5991,8 +5195,7 @@
 
   async function maybeDownloadCurrentImage() {
     const { autoSaveEnabled = true } = await storageGet("sync", ["autoSaveEnabled"]);
-    // 기록 재생성 always saves: that is the whole point of the run
-    if (autoSaveEnabled === false && !saveContext.exact) {
+    if (autoSaveEnabled === false) {
       return;
     }
 
@@ -6058,13 +5261,6 @@
     }
     saveContext.lastSavedHash = fingerprint;
     // Did NovelAI really draw this with the run's character tags?
-    // 기록 재생성: the record's own name and folder, nothing else
-    if (saveContext.exact) {
-      saveContext.counter += 1;
-      const job = saveContext.exact;
-      job.promise = regenStorePicture(job, dataUrl);
-      return { saved: true };
-    }
     const drift = checkTagDrift(saveContext.expectChars, dataUrl);
     const drifted = Boolean(drift && drift.length);
     // NovelAI sometimes keeps drawing with the PREVIOUS item's tags for a
@@ -6449,7 +5645,7 @@
     await scheduleNextAutoClick();
   }
 
-  async function startAutoGenerate({ exact = null, target = 0, saveName = "", folderName = "", axes = null, applyPrompt = null, applyBasePrompt = null, applyCharacterPrompt = null, applyBaseNegative = null, applyCharacterNegative = null, shouldContinue = null } = {}) {
+  async function startAutoGenerate({ target = 0, saveName = "", folderName = "", axes = null, applyPrompt = null, applyBasePrompt = null, applyCharacterPrompt = null, applyBaseNegative = null, applyCharacterNegative = null, shouldContinue = null } = {}) {
     if (!(await runSafetyChecks({ alertUser: true }))) {
       return { ok: false, error: "안전 점검 실패" };
     }
@@ -6509,7 +5705,6 @@
     saveContext = {
       baseName: saveName || "",
       folderName: folderName || "",
-      exact: exact || null, // 기록 재생성: { id, folder, name, format, item }
       axes: axes || null, // 캐릭터·배경·표정 of a combination item, kept with each saved picture
       counter: 0,
       lastSavedSrc: saveContext.lastSavedSrc || "",
@@ -10204,14 +9399,12 @@
     }
     renderAutoRefBar();
     renderI2IRefBar();
-    renderRegenRefBar();
   }
 
   function saveAutoReferences() {
     normalizeRefsInPlace(autoReferences);
     void storageSet("local", { [AUTO_REFS_KEY]: autoReferences });
     renderI2IRefBar();
-    renderRegenRefBar();
     if (selectedQueueId === "common") renderQueueEditor();
   }
 
@@ -11226,12 +10419,12 @@
       return {
         running: true,
         title: entry ? entry.name : i2iRunLabel(),
-        sub: [`${i2iRun.kind === "regen" ? "재생성" : "i2i"} ${i2iRun.position}/${i2iRun.total}`, eta ? `약 ${eta}` : ""].filter(Boolean).join(" · "),
+        sub: [`i2i ${i2iRun.position}/${i2iRun.total}`, eta ? `약 ${eta}` : ""].filter(Boolean).join(" · "),
         percent,
         details: [
           ["지금", entry ? entry.name : "준비 중"],
           [i2iRunLabel(), `${i2iRun.position} / ${i2iRun.total}장${i2iRun.perImage > 1 ? ` (그림마다 ${i2iRun.perImage}장)` : ""}`],
-          ["모델", i2iRun.lastInfo?.model || (i2iRun.kind === "regen" ? "기록대로" : i2iSettings.model || "화면 그대로")],
+          ["모델", i2iRun.lastInfo?.model || i2iSettings.model || "화면 그대로"],
           ["남은 시간", etaText],
         ],
       };
@@ -12462,22 +11655,6 @@
       return true;
     }
 
-    if (activeTab === "regen") {
-      if (i2iRun.active) {
-        setStatus("기록 재생성 중에는 레퍼런스를 바꿀 수 없어요.", "warn");
-        return true;
-      }
-      if (!Array.isArray(regenSettings.references)) regenSettings.references = [];
-      normalizeRefsInPlace(regenSettings.references);
-      const added = await ingestRefFilesInto(imgFiles, regenSettings.references, 8);
-      if (added > 0) {
-        await saveRegenSettings();
-        renderRegenRefBar();
-        setStatus(`기록 재생성 레퍼런스 ${added}장을 넣었어요.`, "ok");
-      }
-      return true;
-    }
-
     return false;
   }
 
@@ -12487,7 +11664,7 @@
     const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes("Files");
     ui.card.addEventListener("dragover", (event) => {
       if (!hasFiles(event)) return;
-      if (!["auto", "gen", "queue", "i2i", "regen"].includes(activeTab)) return;
+      if (!["auto", "gen", "queue", "i2i"].includes(activeTab)) return;
       event.preventDefault();
       event.stopPropagation();
       if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
@@ -12496,7 +11673,7 @@
       if (!hasFiles(event)) return;
       const imgFiles = Array.from(event.dataTransfer?.files || []).filter(isImageLikeFile);
       if (!imgFiles.length) return;
-      if (!["auto", "gen", "queue", "i2i", "regen"].includes(activeTab)) return;
+      if (!["auto", "gen", "queue", "i2i"].includes(activeTab)) return;
       event.preventDefault();
       event.stopPropagation();
       void addImageFilesToActiveTabRefs(imgFiles);
@@ -12510,7 +11687,7 @@
       const inText = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.isContentEditable);
       const hasPlain = Array.from(cd.types || []).includes("text/plain") && Boolean(cd.getData("text/plain"));
       if (inText && hasPlain) return;
-      if (!["auto", "gen", "queue", "i2i", "regen"].includes(activeTab)) return;
+      if (!["auto", "gen", "queue", "i2i"].includes(activeTab)) return;
       event.preventDefault();
       event.stopPropagation();
       void addImageFilesToActiveTabRefs(imgFiles);
@@ -13538,7 +12715,6 @@
       .ias-shell[data-tab="gen"] .ias-tb-actions[data-for="gen"],
       .ias-shell[data-tab="queue"] .ias-tb-actions[data-for="queue"],
       .ias-shell[data-tab="i2i"] .ias-tb-actions[data-for="i2i"],
-      .ias-shell[data-tab="regen"] .ias-tb-actions[data-for="regen"],
       .ias-shell[data-tab="memo"] .ias-tb-actions[data-for="memo"] { display: flex; }
       .ias-tb-icon {
         width: 30px; height: 28px; border: none; border-radius: 6px; background: transparent; color: var(--text2);
@@ -13782,35 +12958,6 @@
       .ias-i2i-row[data-state="now"] { background: color-mix(in srgb, var(--accent) 14%, transparent); }
       .ias-i2i-row[data-state="error"] .ias-i2i-mark, .ias-i2i-row[data-state="error"] .ias-i2i-sub { color: #e5534b; }
 
-      /* 기록 재생성 */
-      .ias-regen-labels { gap: 12px; }
-      .ias-check { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--text); cursor: pointer; }
-      .ias-check input { accent-color: var(--accent); margin: 0; }
-      .ias-regen-chips { flex-wrap: wrap; justify-content: flex-start !important; gap: 6px; padding-top: 0; }
-      .ias-chip { height: 24px; padding: 0 10px; border-radius: 12px; border: 0.5px solid var(--field-border); background: var(--elev); color: var(--text2); font-size: 12px; display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
-      .ias-chip small { color: var(--text3); font-size: 11px; }
-      .ias-chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
-      .ias-chip[aria-pressed="true"] small { color: rgba(255,255,255,0.8); }
-      .ias-regen-src { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
-      .ias-regen-warn .ias-form-note { margin: 0 0 6px; }
-      .ias-regen-warn b { color: var(--text); font-weight: 600; }
-      .ias-regen-dry-out { max-height: 220px; overflow: auto; margin: 0 0 10px; padding: 10px 12px; border-radius: 10px; background: var(--card); color: var(--text2); font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }
-      .ias-regen-row { display: grid; grid-template-columns: auto minmax(0, 1fr) 18px; column-gap: 10px; align-items: center; padding: 6px 12px; font-size: 12.5px; }
-      .ias-regen-row + .ias-regen-row { border-top: 0.5px solid var(--hair); }
-      .ias-regen-row[data-state="now"] { background: color-mix(in srgb, var(--accent) 14%, transparent); }
-      .ias-regen-row[data-state="done"] .ias-i2i-name { color: var(--text3); }
-      .ias-regen-row[data-state="error"] .ias-i2i-mark, .ias-regen-row[data-state="error"] .ias-i2i-sub:first-of-type { color: #e5534b; }
-      .ias-regen-text { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
-      .ias-regen-thumbs { display: flex; gap: 4px; }
-      .ias-regen-img { width: 52px; height: 52px; object-fit: contain; border-radius: 6px; background: var(--elev); }
-      .ias-regen-img[hidden] { display: none; }
-      .ias-regen-flag { display: inline-block; margin-right: 5px; padding: 0 5px; border-radius: 4px; font-size: 10.5px; font-weight: 600; line-height: 16px; background: var(--hover); color: var(--text2); }
-      .ias-regen-flag[data-kind="i2i"] { background: color-mix(in srgb, var(--warn) 22%, transparent); color: var(--warn); }
-      .ias-regen-verdict { font-size: 11.5px; font-weight: 600; }
-      .ias-regen-verdict[data-v="same"] { color: var(--success); }
-      .ias-regen-verdict[data-v="close"] { color: var(--accent); }
-      .ias-regen-verdict[data-v="diff"] { color: var(--warn); }
-
       /* 레퍼런스 이미지 카드 */
       .ias-ref-host { display: flex; flex-direction: column; gap: 6px; padding: 6px 12px 10px; }
       .ias-combo-ref-box .ias-ref-host, .ias-qref-box .ias-ref-host { padding: 4px 0 0; }
@@ -13842,12 +12989,12 @@
   }
 
   // Sidebar icons: filled glyphs, tinted with the accent like a macOS sidebar.
-  const SIDE_ICONS = { auto: "sparkle", gen: "grid", queue: "list", i2i: "image", regen: "refresh", memo: "bookmark", library: "photos", help: "help", settings: "settings" };
+  const SIDE_ICONS = { auto: "sparkle", gen: "grid", queue: "list", i2i: "image", memo: "bookmark", library: "photos", help: "help", settings: "settings" };
   function sideIcon(name, size = 17) {
     return globalThis.NAIIcons ? NAIIcons.svg(SIDE_ICONS[name] || name, size, "ias-tab-ic") : "";
   }
 
-  const TAB_TITLES = { auto: "바로 생성", gen: "조합", queue: "대기열", i2i: "폴더 i2i", regen: "기록 재생성", memo: "메모", settings: "설정" };
+  const TAB_TITLES = { auto: "바로 생성", gen: "조합", queue: "대기열", i2i: "폴더 i2i", memo: "메모", settings: "설정" };
 
   function sideTab(name, { active = false, badge = "" } = {}) {
     return `<button class="ias-tab" type="button" data-tab="${name}" data-active="${active}">${sideIcon(name)}<span class="ias-tab-label">${TAB_TITLES[name]}</span><span class="ias-tab-badge" data-badge="${name}">${badge}</span></button>`;
@@ -13876,7 +13023,6 @@
               ${sideTab("gen")}
               ${sideTab("queue")}
               ${sideTab("i2i")}
-              ${sideTab("regen")}
               ${sideTab("memo")}
             </div>
             <div class="ias-side-foot">
@@ -13938,13 +13084,6 @@
               <div class="ias-tb-actions" data-for="i2i">
                 <button class="ias-tb-text ias-i2i-pick" type="button" title="i2i 할 그림이 든 폴더를 골라요">폴더 고르기</button>
                 <button class="ias-btn ias-tb-primary ias-i2i-run" type="button" disabled>${icon("play_arrow", 14)}<span>i2i 시작</span></button>
-              </div>
-
-              <div class="ias-tb-actions" data-for="regen">
-                <button class="ias-tb-text ias-regen-load" type="button" title="고른 라벨 · 캐릭터의 보관함 기록을 불러와요">목록 불러오기</button>
-                <button class="ias-tb-text ias-regen-dry" type="button" disabled title="첫 기록으로 보낼 요청을 만들어 보기만 해요 (보내지 않아요)">요청 미리보기</button>
-                <button class="ias-tb-text ias-regen-try" type="button" disabled title="남은 기록 중 앞의 3장만 만들어서 미리보기와 비교해요">3장만 시험</button>
-                <button class="ias-btn ias-tb-primary ias-regen-run" type="button" disabled>${icon("play_arrow", 14)}<span>전부 시작</span></button>
               </div>
 
               <div class="ias-tb-actions" data-for="memo">
@@ -14144,84 +13283,6 @@
 
                 <div class="ias-form-title ias-i2i-list-title"><span class="ias-grow">그림</span><span class="ias-i2i-count"></span><button class="ias-text-btn ias-i2i-clear-done" type="button" hidden>한 그림 기록 지우기</button></div>
                 <div class="ias-i2i-list"></div>
-              </div>
-            </div>
-
-            <!-- 기록 재생성 -->
-            <div class="ias-pane ias-pane-form ias-regen-pane" data-pane="regen">
-              <div class="ias-scroll">
-                <p class="ias-form-note">보관함 기록(프롬프트 · 네거티브 · 캐릭터와 위치 · 시드 · 모델 · 해상도 · 스텝 · CFG · 샘플러 · 노이즈 스케줄)을 그대로 넣어서 그림을 다시 만들어요. 기록에 없는 값은 채우지 않고, 그런 기록은 만들지 않고 빠진 값을 알려 줘요.</p>
-                <div class="ias-form-title">고르기</div>
-                <div class="ias-form-group">
-                  <div class="ias-form-row">
-                    <span>셀렉 라벨</span>
-                    <div class="ias-inline ias-regen-labels">
-                      ${REGEN_LABELS.map(([key, label]) => `<label class="ias-check"><input type="checkbox" data-regen-label="${key}"><span>${label}</span></label>`).join("")}
-                    </div>
-                  </div>
-                  <div class="ias-form-row ias-regen-char-row">
-                    <span>캐릭터 폴더<small class="ias-regen-char-note">전부</small></span>
-                  </div>
-                  <div class="ias-form-row ias-regen-chips ias-regen-chars"></div>
-                </div>
-
-                <div class="ias-form-title">모델<small class="ias-i2i-title-note"> · 기록의 모델 이름마다 · 첫 그림의 모델 이름이 기록과 다르면 바로 멈춰요</small></div>
-                <div class="ias-form-group ias-regen-models"><div class="ias-form-row"><span class="ias-form-note">목록을 불러오면 나와요</span></div></div>
-
-                <div class="ias-form-title">레퍼런스 이미지</div>
-                <div class="ias-form-group">
-                  <div class="ias-form-row">
-                    <span>레퍼런스 이미지<small>기록의 고정 시드·태그에 캐릭터·화풍 레퍼런스를 덧입혀요</small></span>
-                    <div class="ias-inline">
-                      <button class="ias-text-btn ias-regen-ref-clear" type="button" hidden>비우기</button>
-                      <button class="ias-btn secondary small ias-regen-ref-cur" type="button" title="지금 NovelAI 화면의 그림 추가">+ 현재 그림</button>
-                      <button class="ias-btn secondary small ias-regen-ref-add" type="button">+ 파일 고르기</button>
-                    </div>
-                  </div>
-                  <div class="ias-form-row">
-                    <label for="ias-regen-use-auto-ref">바로 생성 레퍼런스 공유</label>
-                    <label class="ias-switch"><input id="ias-regen-use-auto-ref" class="ias-regen-use-auto-ref" type="checkbox" data-regen="useAutoReferences"><span class="ias-slider"></span></label>
-                  </div>
-                  <div class="ias-form-row">
-                    <label for="ias-regen-keep-screen-ref">NovelAI 화면 레퍼런스 유지<small>위 목록이 비어 있을 때 NovelAI 페이지에 올려 둔 레퍼런스를 빼지 않고 그대로 써요</small></label>
-                    <label class="ias-switch"><input id="ias-regen-keep-screen-ref" class="ias-regen-keep-screen-ref" type="checkbox" data-regen="keepScreenRefs"><span class="ias-slider"></span></label>
-                  </div>
-                  <div class="ias-ref-host ias-regen-ref-list"></div>
-                </div>
-
-                <div class="ias-form-title">저장</div>
-                <div class="ias-form-group">
-                  <div class="ias-form-row">
-                    <label for="ias-regen-layout">폴더 구조<small>파일 이름은 원래 이름 그대로 · 같은 이름이 있으면 덮어쓰지 않고 [2]</small></label>
-                    <select class="ias-input" id="ias-regen-layout" data-regen="layout">
-                      <option value="cull">_셀렉/라벨/캐릭터 (보관함이 라벨을 다시 읽음)</option>
-                      <option value="char">캐릭터/라벨</option>
-                      <option value="original">기록의 원래 경로</option>
-                    </select>
-                  </div>
-                  <div class="ias-form-row">
-                    <label for="ias-regen-folder">다운로드 안 폴더</label>
-                    <input class="ias-input" id="ias-regen-folder" type="text" placeholder="NovelAI" data-regen="folder">
-                  </div>
-                  <div class="ias-form-row">
-                    <label for="ias-regen-skip">이미 한 기록 건너뛰기<small>멈췄다 다시 누르면 남은 기록부터 해요</small></label>
-                    <label class="ias-switch"><input id="ias-regen-skip" type="checkbox" data-regen="skipDone"><span class="ias-slider"></span></label>
-                  </div>
-                  <div class="ias-form-row">
-                    <label for="ias-regen-protect">보관함 기록 지키기<small>켜 두면 보관함이 파일 없는 기록을 목록에서 빼지 않아요</small></label>
-                    <label class="ias-switch"><input id="ias-regen-protect" class="ias-regen-protect" type="checkbox"><span class="ias-slider"></span></label>
-                  </div>
-                  <div class="ias-form-row">
-                    <label for="ias-regen-variety">Variety+<small>기록에 없는 값이에요 · 보통 꺼 둬요</small></label>
-                    <select class="ias-input" id="ias-regen-variety" data-regen="variety"><option value="off">끄고 보냄</option><option value="screen">NovelAI 화면 그대로</option></select>
-                  </div>
-                </div>
-                <div class="ias-path-line ias-regen-save-line" title="이렇게 저장돼요"></div>
-
-                <div class="ias-form-title ias-i2i-list-title"><span class="ias-grow">기록</span><span class="ias-i2i-count ias-regen-count"></span><button class="ias-text-btn ias-regen-clear-done" type="button" hidden>한 기록 지우기</button></div>
-                <div class="ias-regen-warn"></div>
-                <pre class="ias-regen-dry-out" hidden></pre>
-                <div class="ias-i2i-list ias-regen-list"></div>
               </div>
             </div>
 
@@ -14861,21 +13922,6 @@
       i2iQueueNote: panelShadow.querySelector(".ias-i2i-queue-note"),
       i2iQueueClear: panelShadow.querySelector(".ias-i2i-queue-clear"),
       i2iRunButton: panelShadow.querySelector(".ias-i2i-run"),
-      regenPane: panelShadow.querySelector(".ias-regen-pane"),
-      regenList: panelShadow.querySelector(".ias-regen-list"),
-      regenChars: panelShadow.querySelector(".ias-regen-chars"),
-      regenCharNote: panelShadow.querySelector(".ias-regen-char-note"),
-      regenModels: panelShadow.querySelector(".ias-regen-models"),
-      regenSaveLine: panelShadow.querySelector(".ias-regen-save-line"),
-      regenCount: panelShadow.querySelector(".ias-regen-count"),
-      regenWarn: panelShadow.querySelector(".ias-regen-warn"),
-      regenDry: panelShadow.querySelector(".ias-regen-dry-out"),
-      regenClearDone: panelShadow.querySelector(".ias-regen-clear-done"),
-      regenProtect: panelShadow.querySelector(".ias-regen-protect"),
-      regenLoadButton: panelShadow.querySelector(".ias-regen-load"),
-      regenDryButton: panelShadow.querySelector(".ias-regen-dry"),
-      regenTryButton: panelShadow.querySelector(".ias-regen-try"),
-      regenRunButton: panelShadow.querySelector(".ias-regen-run"),
       i2iList: panelShadow.querySelector(".ias-i2i-list"),
       i2iCount: panelShadow.querySelector(".ias-i2i-count"),
       i2iClearDone: panelShadow.querySelector(".ias-i2i-clear-done"),
@@ -14888,12 +13934,6 @@
       i2iRefAdd: panelShadow.querySelector(".ias-i2i-ref-add"),
       i2iRefCur: panelShadow.querySelector(".ias-i2i-ref-cur"),
       i2iRefClear: panelShadow.querySelector(".ias-i2i-ref-clear"),
-      regenUseAutoRef: panelShadow.querySelector(".ias-regen-use-auto-ref"),
-      regenKeepScreenRef: panelShadow.querySelector(".ias-regen-keep-screen-ref"),
-      regenRefList: panelShadow.querySelector(".ias-regen-ref-list"),
-      regenRefAdd: panelShadow.querySelector(".ias-regen-ref-add"),
-      regenRefCur: panelShadow.querySelector(".ias-regen-ref-cur"),
-      regenRefClear: panelShadow.querySelector(".ias-regen-ref-clear"),
       panes: Array.from(panelShadow.querySelectorAll(".ias-pane")),
       sideClose: panelShadow.querySelector(".ias-side-close"),
       sideMin: panelShadow.querySelector(".ias-side-min"),
@@ -15039,7 +14079,6 @@
 
     bindEvents();
     await initI2IPane();
-    await initRegenPane();
     // a guard left on by an earlier copy of this script (extension reloaded mid-run)
     void i2iHookCall("guard", { on: false });
 

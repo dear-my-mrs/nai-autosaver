@@ -57,20 +57,6 @@
     return typeof value === "number" && Number.isFinite(value);
   }
 
-  // Fields that carry pictures or vibes into a request. A record keeps none
-  // of them, so a replayed picture never takes any from the screen.
-  const PICTURE_FIELDS = [
-    "image", "mask", "strength", "noise", "extra_noise_seed", "color_correct", "add_original_image",
-    "image_cache_secret_key", "mask_cache_secret_key", "inpaintImg2ImgStrength",
-    "reference_image", "reference_information_extracted", "reference_strength",
-    "reference_image_multiple", "reference_information_extracted_multiple", "reference_strength_multiple",
-    "reference_image_cache_secret_key", "reference_image_cache_secret_keys",
-    "director_reference_images", "director_reference_descriptions", "director_reference_information_extracted",
-    "director_reference_strength_values", "director_reference_secondary_strength_values",
-    "director_reference_images_cached", "director_reference_image_cache_secret_keys",
-    "controlnet_condition", "controlnet_model", "controlnet_strength",
-  ];
-
   const REF_FIELDS = [
     "director_reference_images",
     "director_reference_descriptions",
@@ -80,7 +66,6 @@
     "director_reference_images_cached",
     "director_reference_image_cache_secret_keys",
   ];
-  const REF_FIELD_SET = new Set(REF_FIELDS);
   const VALID_REF_MODES = new Set(["character&style", "character", "style", "outfit"]);
 
   function applyReferencesToParams(params, family, refMeta, { multipart = false } = {}) {
@@ -132,76 +117,6 @@
     return imgs.length;
   }
 
-  // spec.record: { prompt, negative, characters[{prompt, negative, center}],
-  // useCoords, useOrder, legacyUc, seed, steps, scale, cfgRescale, sampler,
-  // noiseSchedule, width, height } — the values NovelAI wrote into the
-  // picture. The prompts there already hold the quality tags and the
-  // Undesired Content preset NovelAI's screen added, so the screen must not
-  // add them again (qualityToggle off, preset "none").
-  // spec.options: { variety: "off" | "screen", ucPreset: value for "none" }
-  function replayRequest(request, params, spec, family, { multipart = false, refMeta = null } = {}) {
-    const r = spec.record || {};
-    const opt = spec.options || {};
-    let chars = Array.isArray(r.characters) ? r.characters.filter((c) => c && (c.prompt || c.negative)) : [];
-    let dropped = 0;
-    const cap = MAX_CHARS[family];
-    if (cap && chars.length > cap) {
-      dropped = chars.length - cap;
-      chars = chars.slice(0, cap);
-    }
-    const center = (c) => (c.center && isFiniteNumber(c.center.x) && isFiniteNumber(c.center.y) ? { x: c.center.x, y: c.center.y } : { x: 0.5, y: 0.5 });
-    const useCoords = typeof r.useCoords === "boolean" ? r.useCoords : chars.some((c) => c.center && (c.center.x !== 0.5 || c.center.y !== 0.5));
-    const base = String(r.prompt ?? "");
-    const neg = String(r.negative ?? "");
-    request.action = "generate";
-    request.input = base;
-    if ("prompt" in params) params.prompt = base;
-    params.negative_prompt = neg;
-    if ("uc" in params) params.uc = neg;
-    if (family === "v4" || family === "v4.5" || family === "v5") {
-      const oldV4p = params.v4_prompt && typeof params.v4_prompt === "object" ? params.v4_prompt : {};
-      const oldV4n = params.v4_negative_prompt && typeof params.v4_negative_prompt === "object" ? params.v4_negative_prompt : {};
-      params.v4_prompt = {
-        ...oldV4p,
-        caption: { base_caption: base, char_captions: chars.map((c) => ({ char_caption: String(c.prompt || ""), centers: [center(c)] })) },
-        use_coords: useCoords,
-        use_order: typeof r.useOrder === "boolean" ? r.useOrder : (oldV4p.use_order ?? true),
-      };
-      params.v4_negative_prompt = {
-        ...oldV4n,
-        caption: { base_caption: neg, char_captions: chars.map((c) => ({ char_caption: String(c.negative || ""), centers: [center(c)] })) },
-        legacy_uc: typeof r.legacyUc === "boolean" ? r.legacyUc : false,
-      };
-      params.characterPrompts = chars.map((c) => ({ prompt: String(c.prompt || ""), uc: String(c.negative || ""), center: center(c), enabled: true }));
-      params.use_coords = useCoords;
-    }
-    // the record's prompts are final: no tags or preset added on top
-    params.qualityToggle = false;
-    if ("ucPreset" in params || opt.ucPreset != null) params.ucPreset = opt.ucPreset ?? 3;
-    if ("ucPresetId" in params) params.ucPresetId = "none";
-    if (isFiniteNumber(r.width) && isFiniteNumber(r.height)) {
-      params.width = r.width;
-      params.height = r.height;
-    }
-    for (const [key, value] of [["steps", r.steps], ["scale", r.scale], ["cfg_rescale", r.cfgRescale]]) {
-      if (isFiniteNumber(value)) params[key] = value;
-    }
-    if (r.sampler) params.sampler = String(r.sampler);
-    if (r.noiseSchedule) params.noise_schedule = String(r.noiseSchedule);
-    if (isFiniteNumber(r.seed)) params.seed = Math.max(0, Math.floor(r.seed)) % 4294967296;
-    params.n_samples = 1;
-    const hasCustomRefs = Array.isArray(refMeta) && refMeta.length > 0;
-    const keepScreenRefs = Boolean(opt.keepScreenRefs) && !hasCustomRefs;
-    for (const key of PICTURE_FIELDS) {
-      if (keepScreenRefs && REF_FIELD_SET.has(key)) continue;
-      delete params[key];
-    }
-    const appliedRefs = hasCustomRefs ? applyReferencesToParams(params, family, refMeta, { multipart }) : 0;
-    // Variety+ is not in the record: off unless the panel says keep the screen's
-    if (opt.variety !== "screen") params.skip_cfg_above_sigma = null;
-    return { request, model: request.model, family, droppedCharacters: dropped, replay: true, references: appliedRefs };
-  }
-
   // template: NovelAI's request object ({ input, model, action, parameters }).
   // spec: what the panel armed (see content.js buildI2ISpec).
   // Returns { request, model, family, error? }. Never mutates `template`.
@@ -248,9 +163,6 @@
         : 0;
       return { request, model: request.model, family, droppedCharacters: 0, references: appliedRefs };
     }
-
-    // 보관함 기록으로 다시 생성: a plain picture made from one record
-    if (spec.mode === "replay") return replayRequest(request, params, spec, family, { multipart, refMeta });
 
     // ---- prompts (only when the picture carried NovelAI data) ----
     const p = spec.prompt;
@@ -363,7 +275,7 @@
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { transformRequest, applyReferencesToParams, modelFamily, editPrompt, PICTURE_FIELDS, REF_FIELDS };
+    module.exports = { transformRequest, applyReferencesToParams, modelFamily, editPrompt, REF_FIELDS };
   }
   if (typeof window === "undefined" || !root.fetch) return;
   if (root[TAG + "Installed"]) return;
@@ -538,55 +450,6 @@
     throw new Error("unknown body type");
   }
 
-  // 보관함 재생성: the whole request comes from the record (+ optional reference override).
-  async function rewriteReplay(body, spec, refs = []) {
-    const run = (text, multipart, refMeta) => {
-      const template = JSON.parse(text);
-      const result = transformRequest(template, spec, { multipart, refMeta });
-      if (result.error) throw { refuse: result.message, result };
-      return { template, result };
-    };
-    if (typeof body === "string") {
-      const refMeta = await buildRefMeta(refs, false);
-      const { template, result } = run(body, false, refMeta);
-      return { body: JSON.stringify(result.request), result, template };
-    }
-    if (body instanceof FormData) {
-      const part = body.get("request");
-      if (!part) throw new Error("multipart without a request part");
-      const refMeta = await buildRefMeta(refs, true);
-      const { template, result } = run(typeof part === "string" ? part : await part.text(), true, refMeta);
-      const next = new FormData();
-      const usedRefs = Math.min(refMeta.length, result.references || 0);
-      for (let i = 0; i < usedRefs; i += 1) {
-        next.append(`director_reference_image_${i}`, new Blob([refMeta[i].png], { type: "image/png" }), "blob");
-      }
-      const keepScreenRefs = Boolean(spec.options?.keepScreenRefs) && !refMeta.length;
-      const dropped = [];
-      for (const [name, value] of body.entries()) {
-        if (name === "request") continue;
-        if (keepScreenRefs && isRefFormPart(name)) {
-          if (typeof value === "string") next.append(name, value);
-          else next.append(name, value, value.name || "blob");
-          continue;
-        }
-        dropped.push(name);
-      }
-      next.append("request", new Blob([JSON.stringify(result.request)], { type: "application/json" }), "blob");
-      return { body: next, result, template, droppedParts: dropped };
-    }
-    if (body instanceof Blob) {
-      const out = await rewriteReplay(await body.text(), spec, refs);
-      return { ...out, body: new Blob([out.body], { type: body.type || "application/json" }) };
-    }
-    throw new Error(`unknown body type: ${Object.prototype.toString.call(body)}`);
-  }
-
-  // For showing a request: long strings (pictures as base64) cut short.
-  function shrink(value) {
-    return JSON.parse(JSON.stringify(value, (key, v) => (typeof v === "string" && v.length > 400 ? `${v.slice(0, 60)}…(${v.length}자)` : v)));
-  }
-
   function describe(result) {
     const r = result.request || {};
     const params = r.parameters || {};
@@ -624,30 +487,6 @@
     // more pictures from the same source get NovelAI's (random) seed
     const spec = job.sent === 0 ? job.spec : { ...job.spec, seed: null };
     job.sent += 1;
-    if (spec.mode === "replay") {
-      try {
-        const { body: next, result, template, droppedParts } = await rewriteReplay(body, spec, job.refs || []);
-        if (spec.dryRun) {
-          // 요청 미리보기: show what would go out, send nothing
-          reply({ type: "dry", id: job.id, template: shrink(template), request: shrink(result.request), droppedParts: droppedParts || [] });
-          armed = null;
-          const refusal = new Error("미리보기라서 보내지 않았어요.");
-          refusal.__iasRefused = true;
-          refusal.__iasDry = true;
-          throw refusal;
-        }
-        reply({ type: "applied", id: job.id, info: { ...describe(result), replay: true, droppedParts: droppedParts || [] }, url: String(url) });
-        return next;
-      } catch (error) {
-        if (error && error.__iasDry) throw error;
-        const message = error && error.refuse ? error.refuse : `기록으로 요청을 만들지 못했어요: ${error?.message || error}`;
-        reply({ type: "refused", id: job.id, message, model: error?.result?.model || "" });
-        armed = null;
-        const refusal = new Error(message);
-        refusal.__iasRefused = true;
-        throw refusal;
-      }
-    }
     if (spec.mode === "settings") {
       try {
         const { body: next, result } = await rewriteSettings(body, spec, job.refs || []);
