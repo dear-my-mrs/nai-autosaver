@@ -1,4 +1,5 @@
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 /* macOS menu-bar popover: menu items, hairline separators, one accent colour */
 :root {
   --bg: #F6F6F6; --text: #1D1D1F; --text2: rgba(0,0,0,0.55); --text3: rgba(0,0,0,0.3);
@@ -23,7 +24,7 @@ h1 { margin: 0; font-size: 13px; font-weight: 700; }
 #pageStatus[data-tone="ok"]::before { content: ""; width: 6px; height: 6px; border-radius: 3px; background: var(--ok); flex: 0 0 auto; }
 main { display: flex; flex-direction: column; padding: 0 5px 6px; }
 .group { padding: 4px 0; }
-.group + .group { border-top: 0.5px solid var(--sep); }
+.group:not([hidden]) ~ .group:not([hidden]) { border-top: 0.5px solid var(--sep); }
 .row {
   width: 100%; min-height: 26px; display: flex; align-items: center; gap: 8px; padding: 3px 9px; border: none; margin: 0; border-radius: 5px;
   background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer;

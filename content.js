@@ -9972,7 +9972,7 @@
   let lastStatus = null;
   function setStatus(message, tone = "neutral") {
     if (message) {
-      logEvent(tone === "warn" ? "warn" : "info", message);
+      logEvent(tone === "error" ? "error" : tone === "warn" ? "warn" : "info", message);
     }
     if (!ui.status) {
       return;
@@ -9995,31 +9995,38 @@
   const TOAST_ICONS = {
     ok: '<svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M7.5 12.5l3 3 6-6.5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     warn: '<svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3L2 20.5h20z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M12 9.5v5" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.25" fill="#fff"/></svg>',
+    error: '<svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M12 7.5v5.5" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.3" fill="#fff"/></svg>',
     neutral: '<svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M12 11v6" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="7.6" r="1.3" fill="#fff"/></svg>',
   };
+  TOAST_ICONS.info = TOAST_ICONS.neutral;
 
   function showToast(message, tone = "neutral") {
     const host = ui.toasts;
     if (!host) {
       return;
     }
+    const isAlert = tone === "warn" || tone === "error";
     // The same message again (e.g. a retried warning) refreshes the existing toast.
     let toast = Array.from(host.children).find((el) => el.dataset.message === message && el.dataset.leaving !== "true");
     if (!toast) {
       toast = document.createElement("div");
       toast.className = "ias-toast";
-      toast.setAttribute("role", tone === "warn" ? "alert" : "status");
+      toast.setAttribute("role", isAlert ? "alert" : "status");
       toast.dataset.message = message;
       toast.innerHTML = `<span class="ias-toast-ic">${TOAST_ICONS[tone] || TOAST_ICONS.neutral}</span><span class="ias-toast-text"></span><button class="ias-toast-close" type="button" aria-label="닫기" title="닫기">${icon("close", 12)}</button>`;
       toast.querySelector(".ias-toast-text").textContent = message;
       toast.querySelector(".ias-toast-close").addEventListener("click", () => dismissToast(toast));
       toast.addEventListener("mouseenter", () => clearTimeout(toast._timer));
       toast.addEventListener("mouseleave", () => armToast(toast));
-      // Only the latest confirmation stays; warnings wait until read or closed.
+      // Only the latest confirmation stays; warnings/errors wait until read or closed.
       for (const old of Array.from(host.children)) {
-        if (old.dataset.tone !== "warn" || host.children.length > 2) dismissToast(old);
+        if ((old.dataset.tone !== "warn" && old.dataset.tone !== "error") || host.children.length > 2) dismissToast(old);
       }
       host.append(toast);
+    } else if (toast.dataset.tone !== tone) {
+      toast.setAttribute("role", isAlert ? "alert" : "status");
+      const ic = toast.querySelector(".ias-toast-ic");
+      if (ic) ic.innerHTML = TOAST_ICONS[tone] || TOAST_ICONS.neutral;
     }
     toast.dataset.tone = tone;
     armToast(toast);
@@ -10027,7 +10034,8 @@
 
   function armToast(toast) {
     clearTimeout(toast._timer);
-    const ms = toast.dataset.tone === "warn" ? 9000 : 3600;
+    const t = toast.dataset.tone;
+    const ms = t === "warn" ? 9000 : t === "error" ? 6000 : 3600;
     toast._timer = setTimeout(() => dismissToast(toast), ms);
   }
 
@@ -12039,6 +12047,7 @@
     return `
       :host { all: initial; }
       *, *::before, *::after { box-sizing: border-box; }
+      [hidden] { display: none !important; }
 
       /* ======================================================================
          Theme tokens (macOS-like). data-theme is "dark" or "light"; "auto"
@@ -12254,7 +12263,8 @@
       .ias-toast-ic { flex: 0 0 auto; margin-top: 1px; display: flex; }
       .ias-toast[data-tone="ok"] .ias-toast-ic { color: var(--success); }
       .ias-toast[data-tone="warn"] .ias-toast-ic { color: var(--warn-icon); }
-      .ias-toast[data-tone="neutral"] .ias-toast-ic { color: var(--text3); }
+      .ias-toast[data-tone="error"] .ias-toast-ic { color: var(--danger); }
+      .ias-toast[data-tone="neutral"] .ias-toast-ic, .ias-toast[data-tone="info"] .ias-toast-ic { color: var(--text3); }
       .ias-toast-text { flex: 1; min-width: 0; }
       .ias-toast-close { flex: 0 0 auto; width: 18px; height: 18px; margin: 0 0 0 2px; border: none; border-radius: 9px; background: transparent; color: var(--text3); display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; }
       .ias-toast-close:hover { background: var(--hover); color: var(--text); }
@@ -12276,6 +12286,7 @@
       .ias-status:empty { display: none; }
       .ias-status[data-tone="ok"] { color: var(--success-text); }
       .ias-status[data-tone="warn"] { color: var(--warn); }
+      .ias-status[data-tone="error"] { color: var(--danger); }
 
       /* ---- forms ---- */
       .ias-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
@@ -12496,7 +12507,7 @@
 
       /* ---- combination screen (design A) ---- */
       .ias-pane-combo { padding: 0; }
-      .ias-combo { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 220px; }
+      .ias-combo { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 260px; }
       .ias-combo-main { min-width: 0; min-height: 0; overflow-y: auto; padding: 14px 18px 16px 20px; display: flex; flex-direction: column; gap: 12px; }
       .ias-combo-inspector { min-height: 0; border-left: 0.5px solid var(--border); background: var(--inspector); padding: 16px 14px; overflow-y: auto; display: flex; flex-direction: column; }
       .ias-combo-inspector .ias-field { margin-bottom: 10px; }
@@ -12527,6 +12538,8 @@
       .ias-chip-count { font-size: 11.5px; opacity: 0.8; font-variant-numeric: tabular-nums; }
       .ias-chip[data-selected="true"] { box-shadow: 0 0 0 2px var(--accent); font-weight: 650; }
       .ias-chip[data-active="true"][data-selected="true"] { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
+      .ias-work-tab[data-active="true"] { background: var(--accent-fill); color: #FFFFFF; box-shadow: none; }
+      .ias-work-tab[data-active="true"][data-selected="true"] { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
       .ias-chip-add {
         width: 26px; height: 26px; border: 1px dashed var(--field-border); border-radius: 7px; background: transparent;
         color: var(--text2); font-size: 15px; line-height: 1; padding: 0; cursor: pointer; flex: 0 0 auto;
@@ -12577,7 +12590,7 @@
       .ias-insp-back:hover { background: var(--accent-soft, rgba(0,122,255,0.1)); }
       .ias-insp-title { font-size: 16px; font-weight: 750; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .ias-insp-member { border-radius: 8px; background: var(--group); border: 0.5px solid var(--border); padding: 8px; margin-bottom: 10px; }
-      .ias-insp-member-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; color: var(--text2); margin-bottom: 6px; }
+      .ias-insp-member-head { display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; color: var(--text2); margin-bottom: 6px; }
       .ias-link-select { width: 100%; height: 28px; margin-bottom: 8px; font-family: inherit; font-size: 12.5px; }
       .ias-link-note { display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; margin-bottom: 8px; border-radius: 7px; background: var(--accent-soft, rgba(0,122,255,0.08)); font-size: 12px; color: var(--text); word-break: break-word; }
       .ias-link-note small { color: var(--text3); font-size: 11px; }
@@ -12755,11 +12768,16 @@
       .ias-pane.ias-pane-split[data-active="true"] { display: grid; grid-template-columns: 214px minmax(0, 1fr); }
       @container iaswin (max-width: 560px) {
         .ias-pane.ias-pane-split[data-active="true"] { grid-template-columns: 150px minmax(0, 1fr); }
-        .ias-toolbar { gap: 8px; padding: 0 10px 0 14px; }
+        .ias-toolbar { gap: 6px; padding: 0 10px 0 14px; }
+        .ias-queue-append-tb { display: none; }
+        .ias-toolbar .ias-tb-text { padding: 0 6px; font-size: 12px; }
+        .ias-toolbar .ias-tb-icon { width: 26px; }
+        .ias-toolbar .ias-btn.ias-tb-primary { padding: 0 10px 0 8px; margin-left: 2px; font-size: 12.5px; }
+        .ias-toolbar .ias-search { width: 112px; }
         .ias-detail-body { padding: 12px 12px 10px; }
         .ias-detail-head { flex-wrap: wrap; row-gap: 6px; }
         .ias-detail-head .ias-title-input, .ias-detail-head .ias-detail-title { flex-basis: 100%; }
-        .ias-detail-foot { padding: 0 8px; gap: 2px; }
+        .ias-detail-foot { padding: 6px 8px; gap: 4px; }
         .ias-detail-foot .ias-btn, .ias-detail-foot button { white-space: nowrap; }
       }
       .ias-split-list { min-height: 0; display: flex; flex-direction: column; border-right: 0.5px solid var(--border); }
@@ -12812,7 +12830,7 @@
       .ias-detail > div:not([hidden]) { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
       .ias-detail-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 16px 18px 12px; display: flex; flex-direction: column; gap: 10px; }
       .ias-detail-foot {
-        height: 44px; flex: 0 0 44px; display: flex; align-items: center; gap: 6px; padding: 0 18px 0 10px;
+        min-height: 44px; flex: 0 0 auto; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; padding: 7px 18px 7px 10px;
         border-top: 0.5px solid var(--border);
       }
       .ias-detail-title { font-size: 17px; font-weight: 700; }
@@ -12959,7 +12977,7 @@
       .ias-i2i-row[data-state="error"] .ias-i2i-mark, .ias-i2i-row[data-state="error"] .ias-i2i-sub { color: #e5534b; }
 
       /* 레퍼런스 이미지 카드 */
-      .ias-ref-host { display: flex; flex-direction: column; gap: 6px; padding: 6px 12px 10px; }
+      .ias-ref-host { display: flex; flex-direction: column; gap: 6px; padding: 6px 12px 10px; container-type: inline-size; container-name: iasref; }
       .ias-combo-ref-box .ias-ref-host, .ias-qref-box .ias-ref-host { padding: 4px 0 0; }
       .ias-qref-box { border-radius: 8px; background: var(--group); border: 0.5px solid var(--border); padding: 8px 10px; }
       .ias-qref-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -12985,6 +13003,17 @@
       .ias-ref-set-label { font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; }
       .ias-ref-set-count { flex: 1; min-width: 0; text-align: right; font-size: 11.5px; color: var(--text3); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .ias-ref-set-note[hidden] { display: none; }
+      @container iasref (max-width: 280px) {
+        .ias-ref-card { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 6px 8px; align-items: center; }
+        .ias-ref-thumb { width: 38px; height: 38px; flex: none; }
+        .ias-ref-body { display: contents; }
+        .ias-ref-top { display: flex; flex-wrap: wrap; gap: 4px 5px; }
+        .ias-ref-name { flex: 1 1 calc(100% - 44px); }
+        .ias-ref-del { order: 1; margin-left: auto; }
+        .ias-ref-mode { order: 2; flex: 1 1 100%; min-width: 0; max-width: none; width: 100% !important; }
+        .ias-ref-sliders { grid-column: 1 / -1; }
+        input.ias-input.ias-ref-num { width: 48px; }
+      }
     `;
   }
 
@@ -13009,7 +13038,7 @@
   function getTemplate() {
     return `
       <style>${getStyles()}</style>
-      <div class="ias-shell" data-collapsed="true" data-theme="dark">
+      <div class="ias-shell" data-collapsed="true" data-theme="dark" data-tab="auto">
         <button class="ias-fab" type="button" data-running="false" title="NAI 자동저장"></button>
         <div class="ias-card">
           <aside class="ias-side" title="빈 곳이나 위쪽 막대를 잡고 끌면 창을 옮길 수 있어요">

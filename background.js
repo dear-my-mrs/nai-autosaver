@@ -93,7 +93,7 @@ function sendMessageToActiveNovelAiTab(request, sendResponse) {
 
       // the page-world i2i hook first (it ignores a second copy), then the panel
       chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["i2i-hook.js"], world: "MAIN" }, () => void chrome.runtime.lastError);
-      chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["queue-store.js", "safe-store.js", "nai-meta.js", "content.js"] }, () => {
+      chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["queue-store.js", "safe-store.js", "tag-ko.js", "icons.js", "nai-meta.js", "content.js"] }, () => {
         if (chrome.runtime.lastError) {
           sendResponse({ ok: false, error: chrome.runtime.lastError.message });
           return;

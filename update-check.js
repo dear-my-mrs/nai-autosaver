@@ -5,7 +5,7 @@
 (function initUpdateCheck(root) {
   "use strict";
 
-  const REPO = "w7k4x9/NAI-AutoSaver";
+  const REPO = "dear-my-mrs/nai-autosaver";
   const BRANCH = "main";
   const RAW = `https://raw.githubusercontent.com/${REPO}/`;
   const STATE_KEY = "naiAutoSaver.update";
